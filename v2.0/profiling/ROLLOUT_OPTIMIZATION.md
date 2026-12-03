@@ -19,7 +19,7 @@ steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
   - A rollout step went from 9.41 to 6.74 s, and `si_sample` from 8.53 to 5.86 s.
   - Peak sampler memory fell from about 51 to about 30 GiB.
   - The CRPS terms of the loss change by at most 0.025× the seed-to-seed
-    noise (`profiling/check_si_bf16.py`).
+    noise on real batches.
 
 ## 2026-12-02 — torch.compile SI sampling (`S2S_COMPILE_SI=1`, off by default)
 
