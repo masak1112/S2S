@@ -30,9 +30,10 @@ echo nvidia-smi
 # PyTorch ops, tag "stock".
 
 # MPI and OpenMP settings
-# Restrict to GPUs 4,5,6,7 only (0-3 are used by other jobs)
-export CUDA_VISIBLE_DEVICES=4,5,6,7
-export NUM_TASKS_PER_NODE=4
+# Restrict to GPUs 4,5,6,7 by default (0-3 are used by other jobs); override
+# with CUDA_VISIBLE_DEVICES=4 NUM_TASKS_PER_NODE=1 for a 1-GPU run
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-4,5,6,7}
+export NUM_TASKS_PER_NODE=${NUM_TASKS_PER_NODE:-4}
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 echo "NUM_TASKS_PER_NODE= ${NUM_TASKS_PER_NODE}"
@@ -42,6 +43,13 @@ export WANDB_MODE=disabled
 export S2S_NVTX=1
 export S2S_FAST_KERNELS=${S2S_FAST_KERNELS:-1}
 if [ "$S2S_FAST_KERNELS" == "1" ]; then tag=fast; else tag=stock; fi
+# S2S_SI_BF16=1 (default here; the trainer defaults to 0): sample with a bf16
+# copy of the frozen SI UNet (tag "_bf16"). S2S_SI_BF16=0 for the fp32 baseline.
+export S2S_SI_BF16=${S2S_SI_BF16:-1}
+if [ "$S2S_SI_BF16" == "1" ]; then tag=${tag}_bf16; fi
+# S2S_COMPILE_SI=1: torch.compile the frozen SI UNet in rollout sampling (tag "_compile")
+export S2S_COMPILE_SI=${S2S_COMPILE_SI:-0}
+if [ "$S2S_COMPILE_SI" == "1" ]; then tag=${tag}_compile; fi
 export NSYS_OUTDIR=$(realpath ../profiling)/reports
 mkdir -p logs $NSYS_OUTDIR
 # Every rank goes through nsys_rank.sh; the ranks in NSYS_RANKS run under nsys

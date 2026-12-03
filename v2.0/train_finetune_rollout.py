@@ -26,6 +26,7 @@ from torch.amp import GradScaler, autocast
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap as ruamelDict
 
+from networks.diffusion import BF16SamplingUNet
 from networks.stochastic_interpolant import StochasticInterpolant
 from train import Trainer
 from train_finetune_decoder import DecoderFinetuner
@@ -70,6 +71,11 @@ class RolloutFinetuner(Trainer):
         for p in self.diff_model.unet.parameters():
             p.requires_grad = False
 
+        # UNet used for rollout SI sampling; built on the first rollout step by
+        # _sampling_unet(), after --finetune_ckpt / _resume have loaded weights.
+        self._si_sampler = None
+        self._si_bf16 = None
+
         decoder_modules = [
             self.diff_model.model_det.upsample,
             self.diff_model.model_det.layer4,
@@ -111,6 +117,40 @@ class RolloutFinetuner(Trainer):
         iters_offset shifts the schedule so training begins at initial_rollout_steps."""
         steps = 1 + (self.iters + self.iters_offset) // self.rollout_step_interval
         return min(steps, self.max_rollout_steps)
+
+    # ------------------------------------------------------------------
+    # UNet used for rollout SI sampling
+    # ------------------------------------------------------------------
+
+    def _sampling_unet(self):
+        """UNet callable for rollout SI sampling, built on first use.
+
+        S2S_SI_BF16=1: sample with a bf16 copy of the frozen UNet
+        (BF16SamplingUNet in networks/diffusion.py; x_t, the time embedding and GroupNorm statistics
+        stay fp32). The copy is a snapshot, so it is built here, after
+        --finetune_ckpt / _resume have loaded the weights.
+        S2S_COMPILE_SI=1: torch.compile it (batch 8, 14-step sample: fp32
+        12.35 -> 8.48 s, bf16 8.64 -> 5.83 s). Inductor's layout optimization
+        is off: it switches convs to channels_last, which makes the GroupNorm
+        var_mean slow (13.58 s, slower than eager).
+        Neither is a submodule of diff_model, so checkpoints keep fp32 weights
+        and their keys.
+        """
+        if self._si_sampler is None:
+            sampler = self.diff_model.unet
+            if os.environ.get("S2S_SI_BF16", "0") == "1":
+                self._si_bf16 = sampler = BF16SamplingUNet(self.diff_model.unet)
+                print("SI UNet sampling: bf16 copy (fp32 SDE state and GroupNorm stats)")
+            if os.environ.get("S2S_COMPILE_SI", "0") == "1":
+                import torch._inductor.config as inductor_config
+                inductor_config.layout_optimization = False
+                sampler = torch.compile(sampler)
+                print("SI UNet sampling: torch.compile (layout_optimization=False)")
+            self._si_sampler = sampler
+        if self._si_bf16 is not None:
+            # follow the frozen UNet's train/eval mode (dropout), as the fp32 path does
+            self._si_bf16.train(self.diff_model.unet.training)
+        return self._si_sampler
 
     # ------------------------------------------------------------------
     # Dataset — use validate=True loaders so multi-step targets are returned
@@ -301,7 +341,7 @@ class RolloutFinetuner(Trainer):
 
                 source_sigma = float(getattr(self.params, 'source_sigma', x.std().item())) * 1.5
                 x_si = self.diff_model.generate(
-                    model_diff=self.diff_model.unet,
+                    model_diff=self._sampling_unet(),
                     z=z,
                     x=x,
                     num_samples=num_samples,

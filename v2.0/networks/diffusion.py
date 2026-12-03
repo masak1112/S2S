@@ -1,4 +1,5 @@
 
+import copy
 import math
 import os
 import torch
@@ -457,6 +458,70 @@ class ConUNet_1degV2(nn.Module):
         x = x[:, :, :r.shape[2], :r.shape[3]]
         return x
 
+
+# ---------------------------------------------------------------------------
+# bf16 copy of a frozen ConUNet_1degV2, used only for no-grad SI sampling
+# (train_finetune_rollout.py, S2S_SI_BF16=1).
+#
+# The sampler runs the UNet 14 times per sample; its kernels are mostly
+# memory-bound passes over large activations, so bf16 halves the bytes moved
+# and lets the convs use bf16 tensor cores. What stays fp32:
+#   * the SDE state x_t and the drift handed back to the sampler,
+#   * the time embedding (sin/cos of t*1000 need fp32); cast to bf16 after time_mlp,
+#   * GroupNorm statistics and affine coefficients; only the output is bf16.
+# The copy is not a submodule of the model, so checkpoints keep their fp32
+# weights and key set. It is a snapshot: build it after all weights are loaded.
+# ---------------------------------------------------------------------------
+class _GroupNormFP32Stats(nn.GroupNorm):
+    """GroupNorm for no-grad bf16 sampling: var_mean accumulates in fp32, the
+    (N, C) coefficients are computed in fp32, and only y = a*x + b is bf16."""
+
+    def forward(self, x):
+        x = x.contiguous()
+        n, c, g = x.shape[0], x.shape[1], self.num_groups
+        var, mean = torch.var_mean(x.view(n, g, -1), dim=-1, correction=0)
+        a = torch.rsqrt(var.float() + self.eps).repeat_interleave(c // g, dim=1)  # (N, C)
+        b = -mean.float().repeat_interleave(c // g, dim=1) * a
+        if self.weight is not None:
+            a = a * self.weight
+            b = b * self.weight + self.bias
+        shape = (n, c) + (1,) * (x.dim() - 2)
+        return torch.addcmul(b.to(x.dtype).view(shape), x, a.to(x.dtype).view(shape))
+
+
+class _ToDtype(nn.Module):
+    def __init__(self, dtype):
+        super().__init__()
+        self.dtype = dtype
+
+    def forward(self, x):
+        return x.to(self.dtype)
+
+
+class BF16SamplingUNet(nn.Module):
+    """Drop-in for the UNet in SI sampling: (x, cond, time) -> drift, fp32 in
+    and out, bf16 inside."""
+
+    def __init__(self, unet):
+        super().__init__()
+        u = copy.deepcopy(unet)
+        gns = [m for m in u.modules() if isinstance(m, nn.GroupNorm)]
+        for m in gns:                       # same parameters, fp32-statistics forward
+            m.__class__ = _GroupNormFP32Stats
+        keep_fp32 = set(u.time_mlp.modules()) | set(gns)
+        for m in u.modules():
+            if m in keep_fp32:
+                continue
+            for p in m.parameters(recurse=False):
+                p.data = p.data.to(torch.bfloat16)
+            for k, b in m._buffers.items():
+                if b is not None and b.is_floating_point():
+                    m._buffers[k] = b.to(torch.bfloat16)
+        u.time_mlp = nn.Sequential(u.time_mlp, _ToDtype(torch.bfloat16))
+        self.unet = u
+
+    def forward(self, x, cond, time):
+        return self.unet(x.to(torch.bfloat16), cond.to(torch.bfloat16), time).float()
 
 
 # ---------------------------------------------------------------------------
