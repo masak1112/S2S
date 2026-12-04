@@ -50,6 +50,13 @@ if [ "$S2S_SI_BF16" == "1" ]; then tag=${tag}_bf16; fi
 # S2S_COMPILE_SI=1: torch.compile the frozen SI UNet in rollout sampling (tag "_compile")
 export S2S_COMPILE_SI=${S2S_COMPILE_SI:-0}
 if [ "$S2S_COMPILE_SI" == "1" ]; then tag=${tag}_compile; fi
+# number of GPUs (ranks) in the report name, e.g. rollout_fast_bf16_compile_4gpu_rank0
+tag=${tag}_${NUM_TASKS_PER_NODE}gpu
+# ROLLOUT_BATCH=N: per-GPU batch for the rollout target only (--batch_size N, report
+# name suffix "_bN", e.g. rollout_fast_bf16_compile_4gpu_b1_rank0). Unset: the YAML
+# batch_size, which train_finetune_rollout.py uses per GPU.
+ROLLOUT_BATCH=${ROLLOUT_BATCH:-}
+rollout_tag=${tag}${ROLLOUT_BATCH:+_b${ROLLOUT_BATCH}}
 export NSYS_OUTDIR=$(realpath ../profiling)/reports
 mkdir -p logs $NSYS_OUTDIR
 # Every rank goes through nsys_rank.sh; the ranks in NSYS_RANKS run under nsys
@@ -88,12 +95,12 @@ profile_decoder() {
 profile_rollout() {
     # as nvidia_brev_finetune_rollout_v6.sh at its starting horizon (5 steps);
     # capture iterations 3-8, with validate_crps_ssr() at iteration 5
-    export NSYS_NAME=rollout_${tag} S2S_PROF_START=3 S2S_PROF_STOP=8
+    export NSYS_NAME=rollout_${rollout_tag} S2S_PROF_START=3 S2S_PROF_STOP=8
     python -m torch.distributed.launch --master_port=29603 --nproc_per_node=$NUM_TASKS_PER_NODE $nsys_launch \
-        ../train_finetune_rollout.py --yaml_config=$config_file --run_num=nsys_profile_${tag} --epochs=1 \
+        ../train_finetune_rollout.py --yaml_config=$config_file --run_num=nsys_profile_${rollout_tag} --epochs=1 \
         --max_rollout_steps=20 --rollout_step_interval=1000 --initial_rollout_steps=5 \
-        --val_every=5 \
-        2>&1 | tee logs/nsys_profile_rollout_${tag}_$(date +%Y%m%d_%H%M).log
+        --val_every=5 ${ROLLOUT_BATCH:+--batch_size=$ROLLOUT_BATCH} \
+        2>&1 | tee logs/nsys_profile_rollout_${rollout_tag}_$(date +%Y%m%d_%H%M).log
 }
 
 profile_inference() {
@@ -130,4 +137,4 @@ case "${1:-all}" in
     *) echo "usage: $0 diffusion|decoder|rollout|inference|inference4|all"; exit 1 ;;
 esac
 
-ls -la $NSYS_OUTDIR/*_${tag}_rank*.nsys-rep
+ls -la $NSYS_OUTDIR/*_${tag}*_rank*.nsys-rep

@@ -5,6 +5,25 @@ Speed-ups to `train_finetune_rollout.py`, newest first.
 The baseline was measured on 1× H100 with batch 4 × 2 members and 5 rollout
 steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
 
+## 2026-12-04 — Data parallel across GPUs (gradient all-reduce, `--batch_size`)
+
+- **What and where:** in `train_finetune_rollout.py`:
+  - `_allreduce_decoder_grads()` averages the decoder gradients over ranks once
+    per iteration.
+  - `_broadcast_model_from_rank0()` starts every rank from the same weights.
+  - The logged losses are averaged over ranks.
+  - A new per-GPU `--batch_size` option.
+
+  `HPC_scripts/nvidia_brev_finetune_rollout_v6.sh` now uses `--batch_size=1` on
+  4 GPUs, which keeps the global batch at 4.
+- **Why:** `diff_model` is not DDP-wrapped, so each rank trained its own decoder
+  and only rank 0's copy was saved. 3 of the 4 GPUs' work was thrown away.
+- **Performance** (bf16 + compile, 5 rollout steps, global batch 4):
+  - A training iteration went from 33.1 s on 1 GPU at batch 4 to 8.7 s on 4 GPUs
+    at batch 1 (3.9×).
+  - The decoder weights stay bit-identical across ranks.
+  - Peak memory per GPU fell from 59 to 17 GiB.
+
 ## 2026-12-02 — bf16 SI sampling (`S2S_SI_BF16=1`, off by default)
 
 - **What and where:** `BF16SamplingUNet` in `networks/diffusion.py`.
@@ -44,5 +63,5 @@ steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
 - **Why:** to profile on a single free GPU and keep one report per variant.
 - **Performance:** no effect; this only changes the profiling setup.
 
-**Combined:** bf16 + compile is 1.98× faster. A rollout step went from 13.44
-to 6.74 s, and a 20-step iteration from about 269 to about 135 s.
+**Combined:** at a global batch of 4, a 5-step iteration went from 67.7 s to
+8.7 s (7.8×), and a 20-step iteration from about 269 s to about 35 s.

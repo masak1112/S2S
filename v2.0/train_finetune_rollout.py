@@ -87,6 +87,7 @@ class RolloutFinetuner(Trainer):
                 p.requires_grad = True
 
         decoder_params = [p for mod in decoder_modules for p in mod.parameters()]
+        self._decoder_params = decoder_params
         n_decoder = sum(p.numel() for p in decoder_params)
         n_total = sum(p.numel() for p in self.diff_model.parameters())
         print(f"Decoder params: {n_decoder:,} / {n_total:,} total")
@@ -510,6 +511,9 @@ class RolloutFinetuner(Trainer):
                     num_samples=num_samples,
                 )
 
+                with nvtx_range("grad_allreduce"):
+                    self._allreduce_decoder_grads()
+
                 with nvtx_range("optimizer"):
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(
@@ -518,6 +522,12 @@ class RolloutFinetuner(Trainer):
                     )
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    logged = torch.tensor([loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse],
+                                          device=self.device)
+                    dist.all_reduce(logged)
+                    loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse = (
+                        logged / dist.get_world_size()).tolist()
                 if i % 100 == 0:
                     logging.info(
                         f"[rollout-finetune] epoch={self.epoch} iter={self.iters} "
@@ -544,6 +554,36 @@ class RolloutFinetuner(Trainer):
                         self.validate_crps_ssr()
 
         return {'train_crps_loss': loss_val, 'epoch': self.epoch}
+
+    # ------------------------------------------------------------------
+    # Data parallel: diff_model is not DDP-wrapped, so ranks are kept in
+    # step by hand (one broadcast at start, one gradient all-reduce per
+    # iteration). Without this each rank trained its own decoder and only
+    # rank 0's copy was saved.
+    # ------------------------------------------------------------------
+
+    def _broadcast_model_from_rank0(self):
+        """Start every rank from rank 0's weights (frozen UNet included: without an
+        SI checkpoint it is randomly initialised with a per-rank seed)."""
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            for t in self.diff_model.state_dict().values():
+                dist.broadcast(t, src=0)
+
+    def _allreduce_decoder_grads(self):
+        """Average the (GradScaler-scaled) decoder gradients over ranks with one
+        flat all-reduce. A non-finite grad on any rank reaches all ranks, so they
+        all skip the same scaler step."""
+        if not (dist.is_initialized() and dist.get_world_size() > 1):
+            return
+        for p in self._decoder_params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        grads = [p.grad for p in self._decoder_params]
+        flat = torch._utils._flatten_dense_tensors(grads)
+        dist.all_reduce(flat)
+        flat.div_(dist.get_world_size())
+        for g, s in zip(grads, torch._utils._unflatten_dense_tensors(flat, grads)):
+            g.copy_(s)
 
     # ------------------------------------------------------------------
     # Checkpoint helpers
@@ -576,6 +616,7 @@ class RolloutFinetuner(Trainer):
                      f"rollout_steps={self.current_rollout_steps})")
 
     def run(self, epochs=10):
+        self._broadcast_model_from_rank0()
         while self.epoch < epochs:
             logs = self.train_one_epoch_rollout()
             if self.wandb_enabled and world_rank == 0:
@@ -603,9 +644,14 @@ if __name__ == '__main__':
                         help='Path to a rollout checkpoint to resume from')
     parser.add_argument('--val_every',            default=0, type=int,
                         help='Run CRPS/SSR validation every N iterations (0 = never)')
+    parser.add_argument('--batch_size',           default=None, type=int,
+                        help='Per-GPU batch size (overrides the YAML batch_size); '
+                             'global batch = batch_size x number of GPUs')
     args = parser.parse_args()
 
     params = YParams(os.path.abspath(args.yaml_config), args.config)
+    if args.batch_size:
+        params['batch_size'] = args.batch_size
 
     if hasattr(params, 'diagnostic_variables') and len(params.diagnostic_variables) > 0:
         params['has_diagnostic'] = True

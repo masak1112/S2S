@@ -25,5 +25,6 @@ python -m torch.distributed.launch --master_port=29504 --nproc_per_node=$NUM_TAS
     --max_rollout_steps=20 \
     --rollout_step_interval=1000 \
     --initial_rollout_steps=5 \
+    --batch_size=1 \
     --finetune_ckpt=results/S2S/rollout_finetune_finetune_rollout_crps_multipsteps_20260811/training_checkpoints/rollout_ckpt_1800.tar
 bing/S2S/v2.0/config
