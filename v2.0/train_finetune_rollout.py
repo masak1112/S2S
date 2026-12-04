@@ -126,23 +126,29 @@ class RolloutFinetuner(Trainer):
     def _sampling_unet(self):
         """UNet callable for rollout SI sampling, built on first use.
 
-        S2S_SI_BF16=1: sample with a bf16 copy of the frozen UNet
+        si_sample_bf16 (YAML) / S2S_SI_BF16: sample with a bf16 copy of the frozen UNet
         (BF16SamplingUNet in networks/diffusion.py; x_t, the time embedding and GroupNorm statistics
         stay fp32). The copy is a snapshot, so it is built here, after
         --finetune_ckpt / _resume have loaded the weights.
-        S2S_COMPILE_SI=1: torch.compile it (batch 8, 14-step sample: fp32
+        si_sample_compile (YAML) / S2S_COMPILE_SI: torch.compile it (batch 8, 14-step sample: fp32
         12.35 -> 8.48 s, bf16 8.64 -> 5.83 s). Inductor's layout optimization
         is off: it switches convs to channels_last, which makes the GroupNorm
         var_mean slow (13.58 s, slower than eager).
+        The environment variable, when set (0/1), overrides the YAML key; both
+        default to off.
         Neither is a submodule of diff_model, so checkpoints keep fp32 weights
         and their keys.
         """
+        def _on(env, key):
+            v = os.environ.get(env)
+            return v == "1" if v is not None else bool(getattr(self.params, key, False))
+
         if self._si_sampler is None:
             sampler = self.diff_model.unet
-            if os.environ.get("S2S_SI_BF16", "0") == "1":
+            if _on("S2S_SI_BF16", "si_sample_bf16"):
                 self._si_bf16 = sampler = BF16SamplingUNet(self.diff_model.unet)
                 print("SI UNet sampling: bf16 copy (fp32 SDE state and GroupNorm stats)")
-            if os.environ.get("S2S_COMPILE_SI", "0") == "1":
+            if _on("S2S_COMPILE_SI", "si_sample_compile"):
                 import torch._inductor.config as inductor_config
                 inductor_config.layout_optimization = False
                 sampler = torch.compile(sampler)

@@ -38,17 +38,27 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 echo "NUM_TASKS_PER_NODE= ${NUM_TASKS_PER_NODE}"
 
+# Launch your script using torch.distributed.launch
+# (exp16_nvidia_v3_full.yaml: data in /data/bing/h5data, checkpoints in
+# /data/bing/checkpoints_UC-S2S_V2)
+config_file=../config/exp16_nvidia_v3_full.yaml
+
 # Profiling settings (utils/profiling.py)
 export WANDB_MODE=disabled
 export S2S_NVTX=1
 export S2S_FAST_KERNELS=${S2S_FAST_KERNELS:-1}
 if [ "$S2S_FAST_KERNELS" == "1" ]; then tag=fast; else tag=stock; fi
-# S2S_SI_BF16=1 (default here; the trainer defaults to 0): sample with a bf16
-# copy of the frozen SI UNet (tag "_bf16"). S2S_SI_BF16=0 for the fp32 baseline.
-export S2S_SI_BF16=${S2S_SI_BF16:-1}
+# Rollout SI sampling: bf16 copy of the frozen UNet (tag "_bf16") and
+# torch.compile (tag "_compile"). Defaults follow config_file
+# (si_sample_bf16 / si_sample_compile); set S2S_SI_BF16 / S2S_COMPILE_SI to
+# 0 or 1 to override for this run.
+yaml_flag() {  # 1 if key: True in $config_file, else 0
+    grep -qiE "^[[:space:]]*$1:[[:space:]]*true" "$config_file" && echo 1 || echo 0
+}
+S2S_SI_BF16=${S2S_SI_BF16:-$(yaml_flag si_sample_bf16)}
+S2S_COMPILE_SI=${S2S_COMPILE_SI:-$(yaml_flag si_sample_compile)}
+export S2S_SI_BF16 S2S_COMPILE_SI
 if [ "$S2S_SI_BF16" == "1" ]; then tag=${tag}_bf16; fi
-# S2S_COMPILE_SI=1: torch.compile the frozen SI UNet in rollout sampling (tag "_compile")
-export S2S_COMPILE_SI=${S2S_COMPILE_SI:-0}
 if [ "$S2S_COMPILE_SI" == "1" ]; then tag=${tag}_compile; fi
 # number of GPUs (ranks) in the report name, e.g. rollout_fast_bf16_compile_4gpu_rank0
 tag=${tag}_${NUM_TASKS_PER_NODE}gpu
@@ -65,10 +75,6 @@ export NSYS_RANKS=${NSYS_RANKS:-0}
 # --use-env: ranks read LOCAL_RANK from the environment (required with --no-python)
 nsys_launch="--use-env --no-python ../profiling/nsys_rank.sh python"
 
-# Launch your script using torch.distributed.launch
-# (exp16_nvidia_v3_full.yaml: data in /data/bing/h5data, checkpoints in
-# /data/bing/checkpoints_UC-S2S_V2)
-config_file=../config/exp16_nvidia_v3_full.yaml
 pp_ckpt=/data/bing/checkpoints_UC-S2S_V2/loaded/4_postprocess_si/pp_si_ckpt_10800.tar
 
 profile_diffusion() {

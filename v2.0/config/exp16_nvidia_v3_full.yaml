@@ -219,6 +219,8 @@ S2S: &S2S
 
   use_reentrant: False
   checkpointing: 2
+  si_sample_bf16: True      # rollout finetune: sample with a bf16 copy of the frozen SI UNet (env S2S_SI_BF16=0/1 overrides)
+  si_sample_compile: True   # rollout finetune: torch.compile the SI sampling UNet (env S2S_COMPILE_SI=0/1 overrides)
   lat: [-89.5, -88.5, -87.5, -86.5, -85.5, -84.5, -83.5, -82.5, -81.5, -80.5,
     -79.5, -78.5, -77.5, -76.5, -75.5, -74.5, -73.5, -72.5, -71.5, -70.5, 
     -69.5, -68.5, -67.5, -66.5, -65.5, -64.5, -63.5, -62.5, -61.5, -60.5, 

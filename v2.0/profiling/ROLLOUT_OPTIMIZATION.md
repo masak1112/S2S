@@ -24,7 +24,7 @@ steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
   - The decoder weights stay bit-identical across ranks.
   - Peak memory per GPU fell from 59 to 17 GiB.
 
-## 2026-12-02 — bf16 SI sampling (`S2S_SI_BF16=1`, off by default)
+## 2026-12-02 — bf16 SI sampling (on via `si_sample_bf16` in `exp16_nvidia_v3_full.yaml`; env `S2S_SI_BF16` overrides)
 
 - **What and where:** `BF16SamplingUNet` in `networks/diffusion.py`.
   - It is a bf16 copy of the frozen SI UNet, used only for sampling.
@@ -40,7 +40,7 @@ steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
   - The CRPS terms of the loss change by at most 0.025× the seed-to-seed
     noise on real batches.
 
-## 2026-12-02 — torch.compile SI sampling (`S2S_COMPILE_SI=1`, off by default)
+## 2026-12-02 — torch.compile SI sampling (on via `si_sample_compile` in `exp16_nvidia_v3_full.yaml`; env `S2S_COMPILE_SI` overrides)
 
 - **What and where:** `_sampling_unet()` in `train_finetune_rollout.py` wraps
   the sampling UNet in `torch.compile`, with Inductor's layout optimization off.
@@ -58,8 +58,9 @@ steps. A rollout step took 13.44 s, and 94 % of that was SI sampling.
 - **What and where:** in `HPC_scripts/nvidia_brev_nsys_profile.sh`:
   - `CUDA_VISIBLE_DEVICES` and `NUM_TASKS_PER_NODE` can be overridden from the
     environment.
-  - `S2S_SI_BF16` (default 1 in this script) adds `_bf16` to the report name,
-    and `S2S_COMPILE_SI` (default 0) adds `_compile`.
+  - `S2S_SI_BF16` adds `_bf16` to the report name and `S2S_COMPILE_SI` adds
+    `_compile`; both default to the config's `si_sample_bf16` /
+    `si_sample_compile`.
 - **Why:** to profile on a single free GPU and keep one report per variant.
 - **Performance:** no effect; this only changes the profiling setup.
 
