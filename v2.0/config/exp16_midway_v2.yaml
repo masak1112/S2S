@@ -55,6 +55,11 @@ S2S: &S2S
   #'maximum_2m_temperature_since_previous_post_processing']
   land_variables: ['volumetric_soil_water_layer_1', 'soil_temperature_level_1', 'skin_temperature']
   ocean_variables: ['sea_surface_temperature']
+  # Extra SST terms in train_finetune_rollout.py (ocean pixels only), added to the step loss:
+  #   sst_weight      * ocean-only CRPS of the SST channel
+  #   sst_bias_weight * |lat-weighted ocean-mean (ensemble-mean SST - truth)|  (std. units; ignored if <= 0.01)
+  sst_weight: 0.2
+  sst_bias_weight: 0.1
   constant_boundary_variables: ['land_sea_mask', 'geopotential_at_surface']
   varying_boundary_variables: ['toa_incident_solar_radiation']
   #, 'snow_depth', 'sea_ice_cover']
