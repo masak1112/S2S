@@ -200,6 +200,17 @@ class DecoderFinetuner(Trainer):
         self.diff_model.eval()
         device = self.device
 
+        # SST bias setup: ocean-only, lat-weighted, in K. The land_sea_mask is constant-boundary
+        # channel (standardised, two distinct values): ocean = lower half.
+        sst_idx_sfc = surf_vars.index('sea_surface_temperature') if 'sea_surface_temperature' in surf_vars else None
+        sst_bias = {d: [] for d in LEAD_DAYS}
+        if sst_idx_sfc is not None:
+            cb_names = list(getattr(self.params, 'constant_boundary_variables', []))
+            lsm = self.constant_boundary_data[0, cb_names.index('land_sea_mask') if 'land_sea_mask' in cb_names else 0]
+            ocean = (lsm < 0.5 * (lsm.min() + lsm.max())).float()  # [H, W]
+            ocean_w = lat_weights.to(device).view(-1, 1) * ocean
+            sst_std = self.valid_dataset.surface_std[sst_idx_sfc].item()  # bias is a difference: mean cancels
+
         # Collect 4 ICs from the validation loader.
         # The validate=True loader returns:
         #   (surf, ua, tgt_surf_steps, tgt_ua_steps, [tgt_diag_steps,] vbc, start_time)
@@ -208,9 +219,10 @@ class DecoderFinetuner(Trainer):
         nvtx_push("val_collect_ics")
         for data in self.valid_data_loader:
             if self.params.has_diagnostic:
-                surf, ua, _tgt_surf, _tgt_ua, _tgt_diag, vbc, _t = data
+                surf, ua, tgt_surf, _tgt_ua, _tgt_diag, vbc, _t = data
             else:
-                surf, ua, _tgt_surf, _tgt_ua, vbc, _t = data
+                surf, ua, tgt_surf, _tgt_ua, vbc, _t = data
+            tgt_surf = tgt_surf.to(device, dtype=torch.float32, non_blocking=True)
             surf = surf.to(device, dtype=torch.float32, non_blocking=True)
             ua = ua.to(device, dtype=torch.float32, non_blocking=True)
             vbc = vbc.to(device, dtype=torch.float32, non_blocking=True)
@@ -219,6 +231,7 @@ class DecoderFinetuner(Trainer):
                     'surf': surf[b:b+1],
                     'ua': ua[b:b+1],
                     'vbc': vbc[b:b+1],  # [1, max_lead+1, C_vbc, H, W]
+                    'tgt_surf': tgt_surf[b:b+1],  # [1, steps, C_sfc, H, W] standardised truth
                 })
                 if len(ic_list) >= NUM_IC:
                     break
@@ -313,6 +326,11 @@ class DecoderFinetuner(Trainer):
                         'spread': spread_val.item(),
                         'ssr': ssr.item(),
                     })
+                if sst_idx_sfc is not None:
+                    pred_sst = ens_surf_t[:, s_idx, sst_idx_sfc].mean(dim=0)       # [H, W] ensemble mean
+                    true_sst = ic['tgt_surf'][0, s_idx, sst_idx_sfc]                # [H, W]
+                    bias = ((pred_sst - true_sst) * ocean_w).sum() / ocean_w.sum() * sst_std
+                    sst_bias[lead_day].append(bias.item())
             nvtx_pop()  # val_metrics
 
         if world_rank == 0:
@@ -327,6 +345,9 @@ class DecoderFinetuner(Trainer):
                     log_lines.append(
                         f"  {label:6s}  lead={lead_day:2d}d  CRPS={crps_m:.4f}  SSR={ssr_m:.4f}"
                     )
+            if sst_idx_sfc is not None:
+                for lead_day in LEAD_DAYS:
+                    log_lines.append(f"  sst    lead={lead_day:2d}d  bias={np.mean(sst_bias[lead_day]):+.4f} K")
             logging.info('\n'.join(log_lines))
 
             if self.wandb_enabled:
@@ -338,8 +359,12 @@ class DecoderFinetuner(Trainer):
                             continue
                         wlog[f'val/{label}_lead{lead_day}d_crps'] = np.mean([r['crps'] for r in recs])
                         wlog[f'val/{label}_lead{lead_day}d_ssr'] = np.mean([r['ssr'] for r in recs])
+                if sst_idx_sfc is not None:
+                    for lead_day in LEAD_DAYS:
+                        wlog[f'val/sst_lead{lead_day}d_bias'] = np.mean(sst_bias[lead_day])
                 wandb.log(wlog, step=self.iters)
 
+        results['sst_bias'] = {d: float(np.mean(v)) for d, v in sst_bias.items() if v}
         self.diff_model.train()
         return results
 

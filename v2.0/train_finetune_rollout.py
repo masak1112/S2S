@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import logging
+import math
 import os
 from collections import OrderedDict
 
@@ -105,7 +106,7 @@ class RolloutFinetuner(Trainer):
         if self.wandb_enabled and world_rank == 0:
             wandb.define_metric('iters')
             for key in ('train/crps_loss', 'train/crps_surface', 'train/crps_upper_air',
-                        'train/crps_diagnostic', 'train/rmse_diagnostic', 'train/rollout_steps', 'lr'):
+                        'train/crps_diagnostic', 'train/rmse_diagnostic', 'train/rollout_steps', 'train/sst_crps', 'train/sst_bias_abs', 'lr'):
                 wandb.define_metric(key, step_metric='iters')
 
     # ------------------------------------------------------------------
@@ -294,6 +295,68 @@ class RolloutFinetuner(Trainer):
     def _get_latitudes(self):
         return torch.from_numpy(np.array(self.params.lat)).float()
 
+    def _sst_ocean_mask(self):
+        """Bool mask [C_sfc, H, W] for the surface CRPS: True everywhere except SST over land.
+
+        SST over land is a constant fill value, so including it only dilutes the ocean error.
+        Returns None when disabled (params.sst_ocean_only False) or SST is not predicted.
+        """
+        if getattr(self, '_sst_mask_built', False):
+            return self._sst_mask
+        self._sst_mask_built = True
+        self._sst_mask = None
+        self._sst_idx = None
+        self._ocean = None
+        surf_vars = list(self.train_datasets[0].surface_variables)
+        if 'sea_surface_temperature' not in surf_vars:
+            return None
+        cb_names = list(getattr(self.params, 'constant_boundary_variables', []))
+        lsm = self.constant_boundary_data[0, cb_names.index('land_sea_mask') if 'land_sea_mask' in cb_names else 0]
+        # standardised land_sea_mask has two values; ocean = lower one
+        ocean = lsm < 0.5 * (lsm.min() + lsm.max())                        # [H, W]
+        self._sst_idx = surf_vars.index('sea_surface_temperature')
+        self._ocean = ocean
+        if not bool(getattr(self.params, 'sst_ocean_only', True)):
+            return None
+        mask = torch.ones(len(surf_vars), *ocean.shape, dtype=torch.bool, device=self.device)
+        mask[self._sst_idx] = ocean
+        self._sst_mask = mask
+        print(f"SST CRPS restricted to ocean ({int(ocean.sum())}/{ocean.numel()} pixels)")
+        return mask
+
+    def _sst_extra_loss(self, pred_sfc, tgt_sfc_rep, latitudes, num_samples):
+        """Optional extra SST terms (ocean only); returns (loss, crps_sst, bias_abs).
+
+        sst_weight:       weight on a dedicated ocean-only CRPS of the SST channel.
+        sst_bias_weight:  weight on |lat-weighted ocean-mean of (ensemble-mean SST - truth)|, in
+                          standardised units. CRPS barely penalises a coherent offset; this does.
+        Both default to 0 (no change to the loss).
+        """
+        zero = torch.zeros((), device=self.device)
+        w_crps = float(getattr(self.params, 'sst_weight', 0.0))
+        w_bias = float(getattr(self.params, 'sst_bias_weight', 0.0))
+        self._sst_ocean_mask()
+        if (w_crps == 0.0 and w_bias == 0.0) or self._sst_idx is None:
+            return zero, zero, zero
+        k = self._sst_idx
+        ocean = self._ocean
+        loss, crps_sst, bias_abs = zero, zero, zero
+        if w_crps > 0.0:
+            fn = Latitude_weighted_CRPSLoss(latitudes, num_ensemble_members=num_samples,
+                                            mask=ocean.unsqueeze(0))
+            crps_sst = fn(pred_sfc[:, k:k + 1], tgt_sfc_rep[:, k:k + 1])
+            loss = loss + w_crps * crps_sst
+        if w_bias > 0.01:
+            lat_w = torch.cos(latitudes * math.pi / 180.0)
+            w = (lat_w / lat_w.mean()).view(-1, 1) * ocean.float()           # [H, W]
+            B = pred_sfc.shape[0] // num_samples
+            ens_mean = pred_sfc[:, k].reshape(B, num_samples, *pred_sfc.shape[-2:]).mean(dim=1)
+            truth = tgt_sfc_rep[:, k].reshape(B, num_samples, *pred_sfc.shape[-2:])[:, 0]
+            bias = ((ens_mean - truth) * w).sum(dim=(-2, -1)) / w.sum()      # [B]
+            bias_abs = bias.abs().mean()
+            loss = loss + w_bias * bias_abs
+        return loss, crps_sst, bias_abs
+
     # ------------------------------------------------------------------
     # Single rollout CRPS step (averaged over lead times)
     # ------------------------------------------------------------------
@@ -320,10 +383,13 @@ class RolloutFinetuner(Trainer):
         """
         latitudes = self._get_latitudes().to(self.device)
         crps_loss_fn = Latitude_weighted_CRPSLoss(latitudes, num_ensemble_members=num_samples)
+        crps_sfc_fn = Latitude_weighted_CRPSLoss(
+            latitudes, num_ensemble_members=num_samples, mask=self._sst_ocean_mask())
 
         s_cur = surface_in       # (B, C_sfc, H, W)
         ua_cur = upper_air_in    # (B, C_ua, P, H, W)
 
+        self._sst_stats = {'crps_sst': 0.0, 'bias_abs': 0.0}
         total_crps_sfc  = 0.0
         total_crps_ua   = 0.0
         total_crps_diag = 0.0
@@ -386,9 +452,12 @@ class RolloutFinetuner(Trainer):
                 tgt_sfc_rep = tgt_sfc.repeat_interleave(num_samples, dim=0)
                 tgt_ua_rep  = tgt_ua.repeat_interleave(num_samples, dim=0)
 
-                crps_sfc = crps_loss_fn(pred_sfc, tgt_sfc_rep)
+                crps_sfc = crps_sfc_fn(pred_sfc, tgt_sfc_rep)
                 crps_ua  = crps_loss_fn(pred_ua,  tgt_ua_rep)
                 step_loss = 0.2 * (crps_sfc + crps_ua)
+                sst_loss, crps_sst, sst_bias_abs = self._sst_extra_loss(
+                    pred_sfc, tgt_sfc_rep, latitudes, num_samples)
+                step_loss = step_loss + sst_loss
 
                 crps_diag    = torch.tensor(0.0, device=self.device)
                 precip_rmse  = torch.tensor(0.0, device=self.device)
@@ -432,6 +501,8 @@ class RolloutFinetuner(Trainer):
             # Accumulate scalar logging values only (no graph retained).
             nvtx_push("item_sync")
             total_crps_sfc    += crps_sfc.item()
+            self._sst_stats['crps_sst'] += crps_sst.item() / num_rollout
+            self._sst_stats['bias_abs'] += sst_bias_abs.item() / num_rollout
             total_crps_ua     += crps_ua.item()
             total_crps_diag   += crps_diag.item()
             total_precip_rmse += precip_rmse.item()
@@ -450,6 +521,11 @@ class RolloutFinetuner(Trainer):
                 pred_ua_sel  = pred_ua.reshape(
                     -1, num_samples, *pred_ua.shape[1:])[:, rand_member]
             s_cur  = pred_sfc_sel.detach().float()
+            # SST over land carries no loss (see _sst_ocean_mask), so keep it at its initial
+            # (fill) value instead of feeding the unconstrained decoder output back in.
+            # The mask is False only at SST-over-land pixels.
+            if self._sst_mask is not None:
+                s_cur = torch.where(self._sst_mask.unsqueeze(0), s_cur, surface_in)
             ua_cur = pred_ua_sel.detach().float()
 
             # Free this step's decoder graph before next step's SI sampling.
@@ -548,6 +624,8 @@ class RolloutFinetuner(Trainer):
                         'train/crps_diagnostic':  crps_diag,
                         'train/rmse_diagnostic':  precip_rmse,
                         'train/rollout_steps':    num_rollout,
+                        'train/sst_crps':         self._sst_stats['crps_sst'],
+                        'train/sst_bias_abs':     self._sst_stats['bias_abs'],
                         'lr': self.optimizer.param_groups[0]['lr'],
                     }, step=self.iters)
 
@@ -650,6 +728,10 @@ if __name__ == '__main__':
                         help='Path to a rollout checkpoint to resume from')
     parser.add_argument('--val_every',            default=0, type=int,
                         help='Run CRPS/SSR validation every N iterations (0 = never)')
+    parser.add_argument('--sst_weight',           default=0.0, type=float,
+                        help='Weight on an extra ocean-only CRPS term for SST (0 = off)')
+    parser.add_argument('--sst_bias_weight',      default=0.0, type=float,
+                        help='Weight on |ocean-mean SST bias of the ensemble mean| (0 = off)')
     parser.add_argument('--batch_size',           default=None, type=int,
                         help='Per-GPU batch size (overrides the YAML batch_size); '
                              'global batch = batch_size x number of GPUs')
@@ -705,6 +787,8 @@ if __name__ == '__main__':
     params['resuming']              = False
     params['run_iter']              = args.run_iter
     params['val_every']             = args.val_every
+    params['sst_weight']            = args.sst_weight
+    params['sst_bias_weight']       = args.sst_bias_weight
     params['log_to_wandb']         = (world_rank == 0) and params['log_to_wandb']
 
     trainer = RolloutFinetuner(

@@ -115,8 +115,10 @@ class Latitude_weighted_CRPSLoss(_Loss):
             skill = self.CRPSSkill(reshaped_input[i], reshaped_target[i])
             spread = self.CRPSSpread(reshaped_input[i])
             loss = skill - spread
-            if self.mask:
-                loss = torch.where(self.mask, loss, torch.nan)
+            if self.mask is not None:
+                # bool mask broadcastable to loss ([C, H, W]); False entries are excluded
+                # from the mean (so e.g. land pixels of one channel only).
+                loss = torch.where(self.mask.to(loss.device), loss, torch.nan)
             total_loss.append(torch.nanmean(loss))
 
         return torch.mean(torch.stack(total_loss))
