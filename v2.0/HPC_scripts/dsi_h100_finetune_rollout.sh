@@ -25,7 +25,7 @@
 set -o pipefail   # a crashed python fails the job instead of tee returning 0
 
 ulimit -l unlimited
-conda activate /net/spaces/monsoon/bing/myenv
+export PATH=/net/spaces/monsoon/bing/myenv/bin:$PATH   # no conda on PATH; use the env directly
 export WANDB_MODE=online
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
