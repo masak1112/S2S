@@ -791,6 +791,12 @@ if __name__ == '__main__':
     params['sst_bias_weight']       = args.sst_bias_weight
     params['log_to_wandb']         = (world_rank == 0) and params['log_to_wandb']
 
+    if params['log_to_wandb']:
+        wandb.init(config=params.params if hasattr(params, 'params') else dict(params),
+                   name=f'rollout_finetune_{args.run_num}',
+                   entity=getattr(params, 'entity', None), group=getattr(params, 'group', None),
+                   project=getattr(params, 'project', None), resume='allow')
+
     trainer = RolloutFinetuner(
         params, world_rank,
         max_rollout_steps=args.max_rollout_steps,
