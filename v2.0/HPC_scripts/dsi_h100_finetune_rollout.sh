@@ -25,7 +25,8 @@
 set -o pipefail   # a crashed python fails the job instead of tee returning 0
 
 ulimit -l unlimited
-export PATH=/net/monsoon/bing/myenv/bin:$PATH   # env copy with wandb 0.31.3 (the /net/spaces copy has 0.21.0, which rejects the new API key)
+export PATH=/net/spaces/monsoon/bing/myenv/bin:$PATH   # /net/monsoon is not mounted on compute nodes
+export PYTHONPATH=/net/spaces/monsoon/bing/wandb_pkgs${PYTHONPATH:+:$PYTHONPATH}   # wandb 0.31.3 (env copy has 0.21.0, which rejects the new API key)
 export WANDB_MODE=online
 export WANDB_BASE_URL=https://api.wandb.ai   # wandb 0.31.3 defaults to the CoreWeave host; our key is for wandb.ai
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
