@@ -25,7 +25,7 @@
 set -o pipefail   # a crashed python fails the job instead of tee returning 0
 
 ulimit -l unlimited
-export PATH=/net/spaces/monsoon/bing/myenv/bin:$PATH   # no conda on PATH; use the env directly
+export PATH=/net/monsoon/bing/myenv/bin:$PATH   # env copy with wandb 0.31.3 (the /net/spaces copy has 0.21.0, which rejects the new API key)
 export WANDB_MODE=online
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
