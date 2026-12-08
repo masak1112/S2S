@@ -65,9 +65,11 @@ import torch
 import torch.distributed as dist
 import xarray as xr
 
+from networks.diffusion import BF16SamplingUNet
 from networks.postprocess_si import PostprocessSI
 from networks.stochastic_interpolant import StochasticInterpolant
 from train import Trainer
+from train_finetune_decoder import DecoderFinetuner
 from utils import logging_utils
 from utils.YParams import YParams
 from utils.profiling import nvtx_range, nvtx_push, nvtx_pop, ProfileWindow
@@ -81,6 +83,11 @@ world_size = dist.get_world_size()
 
 class PostprocessInference(Trainer):
     """Base-model ensemble inference with postprocess-SI spread correction."""
+
+    # bf16 / torch.compile latent-SI sampler, shared with the decoder and
+    # rollout finetunes (si_sample_bf16 / si_sample_compile, S2S_SI_BF16 /
+    # S2S_COMPILE_SI). Built on the first base step, after the checkpoints load.
+    _sampling_unet = DecoderFinetuner._sampling_unet
 
     def __init__(self, params, world_rank, pp_ckpt: str,
                  num_members: int = 40, blend: float = 1.0,
@@ -151,6 +158,9 @@ class PostprocessInference(Trainer):
         for p in self.diff_model.parameters():
             p.requires_grad = False
         self.diff_model.eval()
+        self._si_sampler = None   # built by _sampling_unet() on first use
+        self._si_bf16 = None
+        self._pp_sampler = None   # built by _pp_unet() on first use
 
         self.get_dataset()
         self._setup_field_spec()
@@ -334,6 +344,31 @@ class PostprocessInference(Trainer):
                 ua_out[:, vi, li] = plane
         return sfc_out, ua_out, diag_out
 
+    def _pp_unet(self):
+        """UNet callable for postprocess-SI sampling, built on first use.
+
+        Same switches as the latent-SI sampler (_sampling_unet): with
+        si_sample_bf16 / S2S_SI_BF16 a bf16 copy of the frozen UNet
+        (BF16SamplingUNet), with si_sample_compile / S2S_COMPILE_SI compiled
+        with CUDA graphs (mode="reduce-overhead"): the 20 small UNet calls per
+        lead step at batch 1 are bound by kernel launches. Both: 192 -> 71 ms per
+        20-step draw, residual within 0.6 % of fp32. Not a submodule of pp_model.
+        """
+        if self._pp_sampler is None:
+            def _on(env, key):
+                v = os.environ.get(env)
+                return v == "1" if v is not None else bool(getattr(self.params, key, False))
+
+            sampler = self.pp_model.unet
+            if _on("S2S_SI_BF16", "si_sample_bf16"):
+                sampler = BF16SamplingUNet(self.pp_model.unet).eval()
+            if _on("S2S_COMPILE_SI", "si_sample_compile"):
+                import torch._inductor.config as inductor_config
+                inductor_config.layout_optimization = False
+                sampler = torch.compile(sampler, mode="reduce-overhead", dynamic=False)
+            self._pp_sampler = sampler
+        return self._pp_sampler
+
     @torch.no_grad()
     def _apply_correction(self, sfc, ua, diag, step: int):
         """Add one SI residual draw to each member, in normalised space."""
@@ -348,6 +383,7 @@ class PostprocessInference(Trainer):
         residual = self.pp_model.sample_residual(
             member, lead_frac=lead_frac, num_samples=1,
             n_steps=int(getattr(self.params, 'pp_sample_steps', 20)),
+            unet=self._pp_unet(),
         )
         corrected = member + self.blend * residual
         out = self._scatter_fields(corrected, sfc, ua, diag)
@@ -421,6 +457,7 @@ class PostprocessInference(Trainer):
             mc_dropout=self.mc_dropout,
             deterministic_latent=(self.base_latent == 'deterministic'),
             latent_cond=self.latent_cond,
+            model_diff=self._sampling_unet(),
         )
 
     @torch.no_grad()
@@ -478,18 +515,27 @@ class PostprocessInference(Trainer):
         logging.info(f"rank {world_rank}: {len(date_idxs)} init dates x "
                      f"{len(my_members)} members {my_members}")
 
-        from torch.utils.data import default_collate
+        from concurrent.futures import ThreadPoolExecutor
+        from torch.utils.data import DataLoader, Subset, default_collate
+
+        # Inference never uses the lead-time targets, so read only the IC and
+        # the boundaries; a DataLoader worker reads the next init date while
+        # the current one runs.
+        self.valid_dataset.load_targets = False
+        loader = iter(DataLoader(Subset(self.valid_dataset, date_idxs), batch_size=1,
+                                 shuffle=False, num_workers=1, prefetch_factor=2,
+                                 pin_memory=True, collate_fn=default_collate))
+        # NetCDF files are written by a background thread while the next member
+        # runs; at most one save is pending.
+        saver = ThreadPoolExecutor(max_workers=1)
+        pending = None
 
         t0 = time.time()
         prof = ProfileWindow("inference_postprocess_si", world_rank)
         for batch_idx in date_idxs:
             prof.step()
             with nvtx_range("load_date_sample"):
-                data = default_collate([self.valid_dataset[batch_idx]])
-            if self.params.has_diagnostic:
-                in_sfc0, in_ua0, _ts, _tu, _td, vbc, times = data
-            else:
-                in_sfc0, in_ua0, _ts, _tu, vbc, times = data
+                in_sfc0, in_ua0, vbc, times = next(loader)
             in_sfc0, in_ua0, vbc = (
                 x.to(self.device, dtype=torch.float32, non_blocking=True)
                 for x in (in_sfc0, in_ua0, vbc))
@@ -528,18 +574,19 @@ class PostprocessInference(Trainer):
                 torch.manual_seed(seed)
                 torch.cuda.manual_seed_all(seed)
 
-                out_sfc = np.zeros((B, steps + 1, in_sfc0.shape[1],
-                                    in_sfc0.shape[2], in_sfc0.shape[3]), np.float32)
-                out_ua = np.zeros((B, steps + 1, in_ua0.shape[1], in_ua0.shape[2],
-                                   in_ua0.shape[3], in_ua0.shape[4]), np.float32)
-                out_diag = (np.zeros((B, steps + 1, self.num_diagnostic_vars,
-                                      in_sfc0.shape[2], in_sfc0.shape[3]), np.float32)
+                # The member's output stays on the GPU (about 1 GB) and is copied
+                # to the CPU once, after the last lead step.
+                out_sfc = torch.zeros((B, steps + 1, *in_sfc0.shape[1:]),
+                                      device=self.device, dtype=torch.float32)
+                out_ua = torch.zeros((B, steps + 1, *in_ua0.shape[1:]),
+                                     device=self.device, dtype=torch.float32)
+                out_diag = (torch.zeros((B, steps + 1, self.num_diagnostic_vars,
+                                         *in_sfc0.shape[2:]),
+                                        device=self.device, dtype=torch.float32)
                             if self.params.has_diagnostic else None)
 
-                out_sfc[:, 0] = self.valid_dataset.surface_inv_transform(
-                    in_sfc0.cpu()).numpy()
-                out_ua[:, 0] = self.valid_dataset.upper_air_inv_transform(
-                    in_ua0.cpu()).numpy()
+                out_sfc[:, 0] = self.valid_dataset.surface_inv_transform(in_sfc0)
+                out_ua[:, 0] = self.valid_dataset.upper_air_inv_transform(in_ua0)
 
                 s_cur, ua_cur = in_sfc0, in_ua0
 
@@ -565,17 +612,14 @@ class PostprocessInference(Trainer):
 
                     # Saved output is the corrected field; the trajectory
                     # continues from whichever `--feedback` selects.
-                    nvtx_push("d2h_inv_transform")
-                    out_sfc[:, step + 1] = self.valid_dataset.surface_inv_transform(
-                        c_sfc.cpu()).numpy()
-                    out_ua[:, step + 1] = self.valid_dataset.upper_air_inv_transform(
-                        c_ua.cpu()).numpy()
+                    nvtx_push("inv_transform")
+                    out_sfc[:, step + 1] = self.valid_dataset.surface_inv_transform(c_sfc)
+                    out_ua[:, step + 1] = self.valid_dataset.upper_air_inv_transform(c_ua)
                     if out_diag is not None and c_diag is not None:
-                        diag_phys = self.valid_dataset.diagnostic_inv_transform(
-                            c_diag.cpu()).numpy()
+                        diag_phys = self.valid_dataset.diagnostic_inv_transform(c_diag)
                         for vi, vname in enumerate(self.valid_dataset.diagnostic_variables):
                             if vname in nonneg_vars:
-                                diag_phys[:, vi] = np.clip(diag_phys[:, vi], 0.0, None)
+                                diag_phys[:, vi] = diag_phys[:, vi].clamp(min=0.0)
                         out_diag[:, step + 1] = diag_phys
                     nvtx_pop()
 
@@ -585,14 +629,22 @@ class PostprocessInference(Trainer):
                         s_cur, ua_cur = p_sfc, p_ua
                     nvtx_pop()  # lead_step
 
-                with nvtx_range("save_prediction"):
-                    self.save_prediction(out_sfc, out_ua, start_times,
-                                         diagnostic_prediction=out_diag, ens_id=ens_id)
+                with nvtx_range("d2h"):
+                    out_np = [t.cpu().numpy() if t is not None else None
+                              for t in (out_sfc, out_ua, out_diag)]
+                if pending is not None:
+                    with nvtx_range("save_wait"):
+                        pending.result()   # re-raises a failed save
+                pending = saver.submit(self._save_member, *out_np, start_times, ens_id)
                 nvtx_pop()  # member
 
             logging.info(f"rank {world_rank}: batch {batch_idx} done "
                          f"({time.time() - t0:.0f}s elapsed)")
 
+        if pending is not None:
+            with nvtx_range("save_wait"):
+                pending.result()
+        saver.shutdown()
         if dist.is_initialized():
             dist.barrier()
         if world_rank == 0:
@@ -601,6 +653,12 @@ class PostprocessInference(Trainer):
     # ------------------------------------------------------------------
     # Saving (format matches inference.py / benchmark format_b loader)
     # ------------------------------------------------------------------
+
+    def _save_member(self, out_sfc, out_ua, out_diag, start_times, ens_id):
+        """save_prediction() for one member; runs on the background saver thread."""
+        with nvtx_range("save_prediction"):
+            self.save_prediction(out_sfc, out_ua, start_times,
+                                 diagnostic_prediction=out_diag, ens_id=ens_id)
 
     def _prediction_path(self, start_time, ens_id):
         """Output path for one (init date, member), matching save_prediction.

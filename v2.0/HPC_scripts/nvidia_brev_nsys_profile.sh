@@ -117,15 +117,18 @@ profile_rollout() {
 }
 
 profile_inference() {
-    # as nvidia_brev_infer_full_rerun.sh on 1 GPU (GPU 4); 3 init dates x 1 member,
-    # capture init date 1 (date 0 is warm-up); predictions are deleted afterwards
-    export NSYS_NAME=inference_${tag} S2S_PROF_START=1 S2S_PROF_STOP=2
-    CUDA_VISIBLE_DEVICES=4 python -m torch.distributed.launch --master_port=29604 --nproc_per_node=1 $nsys_launch \
-        ../inference_postprocess_si.py --yaml_config=$config_file --config=S2S --run_num=nsys_profile_infer_${tag} \
+    # as nvidia_brev_infer_full_rerun.sh on 1 GPU, the first in CUDA_VISIBLE_DEVICES
+    # (GPU 4 by default); 3 init dates x 1 member, capture init date 1 (date 0 is
+    # warm-up); predictions are deleted afterwards. Always 1 rank, so the report
+    # name says _1gpu whatever NUM_TASKS_PER_NODE is.
+    local itag=${tag%_${NUM_TASKS_PER_NODE}gpu}_1gpu
+    export NSYS_NAME=inference_${itag} S2S_PROF_START=1 S2S_PROF_STOP=2
+    python -m torch.distributed.launch --master_port=29604 --nproc_per_node=1 $nsys_launch \
+        ../inference_postprocess_si.py --yaml_config=$config_file --config=S2S --run_num=nsys_profile_infer_${itag} \
         --pp_ckpt=$pp_ckpt --blend=1.0 --feedback=base --base_latent=si --mc_dropout=off \
         --num_members=1 --inference_steps=45 --years 2019 --max_dates 3 --overwrite \
-        2>&1 | tee logs/nsys_profile_inference_${tag}_$(date +%Y%m%d_%H%M).log
-    rm -f results/S2S/nsys_profile_infer_${tag}/predictions/*.nc
+        2>&1 | tee logs/nsys_profile_inference_${itag}_$(date +%Y%m%d_%H%M).log
+    rm -f results/S2S/nsys_profile_infer_${itag}/predictions/*.nc
 }
 
 profile_inference4() {

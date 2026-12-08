@@ -230,6 +230,7 @@ class PostprocessSI(nn.Module):
         n_steps: int = 20,
         eps: float = 0.0,
         temperature: float = 1.0,
+        unet=None,
     ) -> torch.Tensor:
         """Integrate the probability-flow / SDE path to draw residual fields.
 
@@ -241,6 +242,8 @@ class PostprocessSI(nn.Module):
             eps:         extra SDE diffusion; 0 gives the deterministic flow,
                          which is the calibrated choice once the SI is trained.
             temperature: scale on the initial noise; >1 inflates spread.
+            unet:        UNet callable for the drift (default self.unet), e.g.
+                         a bf16 / compiled copy for faster inference.
 
         Returns:
             [B*num_samples, n_fields, H, W] residuals in physical units.
@@ -255,12 +258,13 @@ class PostprocessSI(nn.Module):
             device=mem.device, dtype=mem.dtype,
         ) * temperature
 
+        net = self.unet if unet is None else unet
         ts = torch.linspace(0.0, 1.0, n_steps + 1, device=mem.device, dtype=mem.dtype)
         for i in range(n_steps):
             t = ts[i]
             dt = ts[i + 1] - t
             t_batch = t.expand(mem.shape[0])
-            drift = self.unet(torch.cat([x_t, mem], dim=1), cond, t_batch)
+            drift = net(torch.cat([x_t, mem], dim=1), cond, t_batch)
             x_t = x_t + drift * dt
             if eps > 0:
                 x_t = x_t + math.sqrt(2 * eps) * torch.sqrt(dt) * torch.randn_like(x_t)

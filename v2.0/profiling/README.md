@@ -26,8 +26,8 @@ runs are unchanged.
     `train_diffusion.py`; `validate_crps_ssr`, `val_collect_ics`, `val_member`,
     `val_base_step`, `val_metrics` in the decoder and rollout finetunes
   - `inference_postprocess_si.py`: `load_date_sample`, `member`, `lead_step`,
-    `base_step`, `pp_correction`, `d2h_inv_transform`, `save_prediction`,
-    `to_netcdf`
+    `base_step`, `pp_correction`, `inv_transform`, `d2h`, `save_wait`, and on
+    the saver thread `save_prediction`, `to_netcdf`
   - `networks/stochastic_interpolant.py`: `encode*`, `unet_fwd_x2`,
     `x_std_item_sync`, `si_sample`, `decode`, `crps_loss`
   - `utils/data_loader_multifiles.py`: `dataset_getitem` and `h5_read`, which
@@ -54,21 +54,21 @@ cd v2.0/HPC_scripts
 Settings, all from the environment:
 - GPUs: `CUDA_VISIBLE_DEVICES` and `NUM_TASKS_PER_NODE`, e.g.
   `CUDA_VISIBLE_DEVICES=0,1,2,3`, or `CUDA_VISIBLE_DEVICES=0 NUM_TASKS_PER_NODE=1`
-  for 1 GPU. The `inference` target always runs 1 rank on GPU 4.
-- SI sampler of the decoder and rollout finetunes: `S2S_SI_BF16` and
-  `S2S_COMPILE_SI` (0/1) override `si_sample_bf16` / `si_sample_compile` in the
-  YAML (both on). `S2S_SI_BF16=0 S2S_COMPILE_SI=0` gives the eager baseline:
-  fp32 sampling in the rollout and in validation, fp16 autocast in decoder
-  training.
+  for 1 GPU. The `inference` target always runs 1 rank, on the first GPU listed.
+- SI samplers of the decoder and rollout finetunes and of inference (latent and
+  postprocess SI): `S2S_SI_BF16` and `S2S_COMPILE_SI` (0/1) override
+  `si_sample_bf16` / `si_sample_compile` in the YAML (both on).
+  `S2S_SI_BF16=0 S2S_COMPILE_SI=0` gives the eager baseline: fp32 sampling in
+  the rollout, validation and inference, fp16 autocast in decoder training.
 - Per-GPU batch: `DECODER_BATCH` and `ROLLOUT_BATCH`, both default 1 (4 for the
   YAML's `batch_size`).
 - Reports go to `profiling/reports/` as
   `<target>_<fast|stock>[_bf16][_compile]_<N>gpu[_b<B>]_rank0.nsys-rep`, with
-  `<N>` = `NUM_TASKS_PER_NODE`. Decoder and rollout reports always get `_b<B>`
-  (default `_b1`); `inference4` reports start with
-  `inference4gpu_`. A run overwrites the report with the same name. The
-  `_bf16` / `_compile` tags are also added to diffusion and inference reports,
-  which ignore those switches.
+  `<N>` = `NUM_TASKS_PER_NODE` (always `1gpu` for `inference`). Decoder and
+  rollout reports always get `_b<B>` (default `_b1`); `inference4` reports
+  start with `inference4gpu_`. A run overwrites the report with the same name.
+  The `_bf16` / `_compile` tags are also added to diffusion reports, which
+  ignore those switches.
 
 `run_profile.sh` in this folder is the first-round launcher. It produced the
 stock-kernel reports on GPUs 0–3, training only:
