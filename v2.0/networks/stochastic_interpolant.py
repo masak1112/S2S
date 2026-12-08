@@ -401,11 +401,14 @@ class StochasticInterpolant(ConditionalDiffusionModel):
 
     def crps_finetune_step(self, surface_in, constant_boundary, varying_boundary,
                            upper_air_in, target_surface, target_upper_air,
-                           latitudes, num_samples: int = 2, target_diagnostic=None):
+                           latitudes, num_samples: int = 2, target_diagnostic=None,
+                           model_diff=None):
         """Generate num_samples ensemble members and compute CRPS loss in output space.
 
         SI/UNet and encoders stay frozen (no_grad). Only the Pangu decoder
         (upsample, layer4, patchrecovery2d, patchrecovery3d) receives gradients.
+        model_diff: UNet callable used for SI sampling (default self.unet), e.g.
+        the bf16 / compiled sampler from DecoderFinetuner._sampling_unet().
         """
         from utils.losses import Latitude_weighted_CRPSLoss
 
@@ -424,7 +427,7 @@ class StochasticInterpolant(ConditionalDiffusionModel):
 
             source_sigma = float(getattr(self.params, 'source_sigma', x.std().item())) * 1.5
             x_si = self.generate(
-                model_diff=self.unet,
+                model_diff=self.unet if model_diff is None else model_diff,
                 z=z,
                 x=x,
                 num_samples=num_samples,
@@ -506,8 +509,12 @@ class StochasticInterpolant(ConditionalDiffusionModel):
                    use_gaussian_latent: bool = False,
                    gaussian_latent_std: float = 1.0,
                    deterministic_latent: bool = False,
-                   latent_cond: str = 'sst'):
+                   latent_cond: str = 'sst',
+                   model_diff=None):
         """One base-model step.
+
+        model_diff: UNet callable used for SI sampling (default self.unet), e.g.
+            the bf16 / compiled sampler from DecoderFinetuner._sampling_unet().
 
         latent_cond: what the latent-space SI UNet is conditioned on through its
             cross-attention branch. 'sst' (default, matches training) uses the
@@ -576,7 +583,7 @@ class StochasticInterpolant(ConditionalDiffusionModel):
             x_si = x + gaussian_latent_std * x.std() * torch.randn_like(x)
         else:
             x_si = self.generate(
-                model_diff=self.unet,
+                model_diff=self.unet if model_diff is None else model_diff,
                 z=z,
                 x=x,
                 num_samples=num_samples,

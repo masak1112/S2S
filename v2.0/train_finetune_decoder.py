@@ -20,9 +20,11 @@ import torch
 import torch.distributed as dist
 import wandb
 from torch.amp import GradScaler, autocast
+from torch.utils.data import default_collate
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap as ruamelDict
 
+from networks.diffusion import BF16SamplingUNet
 from networks.stochastic_interpolant import StochasticInterpolant
 from train import Trainer
 from utils import logging_utils
@@ -33,6 +35,24 @@ if not dist.is_initialized():
     dist.init_process_group(backend='nccl', init_method='env://')
 
 world_rank = dist.get_rank()
+
+
+class _FP32InputSampler(torch.nn.Module):
+    """Casts the SDE input to fp32 before the compiled bf16 sampler.
+
+    Under the decoder's fp16 autocast the first SDE input is fp16 and later ones
+    fp32 (the bf16 sampler returns an fp32 drift); one input dtype means one
+    compiled graph instead of two, with the same bf16 values (fp16 -> fp32 is
+    exact). A module rather than a lambda, so sample()'s train()/eval() for MC
+    dropout reach the wrapped sampler.
+    """
+
+    def __init__(self, sampler):
+        super().__init__()
+        self.sampler = sampler
+
+    def forward(self, x, cond, time):
+        return self.sampler(x.float(), cond, time)
 
 
 class DecoderFinetuner(Trainer):
@@ -52,6 +72,11 @@ class DecoderFinetuner(Trainer):
         for p in self.diff_model.unet.parameters():
             p.requires_grad = False
 
+        # UNet used for SI sampling; built on the first training step by
+        # _sampling_unet(), after --finetune_ckpt / _resume have loaded weights.
+        self._si_sampler = None
+        self._si_bf16 = None
+
         # Unfreeze decoder layers only
         decoder_modules = [
             self.diff_model.model_det.upsample,
@@ -64,6 +89,7 @@ class DecoderFinetuner(Trainer):
                 p.requires_grad = True
 
         decoder_params = [p for mod in decoder_modules for p in mod.parameters()]
+        self._decoder_params = decoder_params
         n_decoder = sum(p.numel() for p in decoder_params)
         n_total = sum(p.numel() for p in self.diff_model.parameters())
         print(f"Decoder params: {n_decoder:,} / {n_total:,} total")
@@ -89,6 +115,51 @@ class DecoderFinetuner(Trainer):
                 for lead in (1, 5, 10):
                     for metric in ('crps', 'ssr'):
                         wandb.define_metric(f'val/{var}_lead{lead}d_{metric}', step_metric='iters')
+
+    # ------------------------------------------------------------------
+    # UNet used for SI sampling (RolloutFinetuner borrows this method)
+    # ------------------------------------------------------------------
+
+    def _sampling_unet(self):
+        """UNet callable for SI sampling, built on first use.
+
+        si_sample_bf16 (YAML) / S2S_SI_BF16: sample with a bf16 copy of the frozen UNet
+        (BF16SamplingUNet in networks/diffusion.py; x_t, the time embedding and GroupNorm statistics
+        stay fp32). The copy is a snapshot, so it is built here, after
+        --finetune_ckpt / _resume have loaded the weights.
+        si_sample_compile (YAML) / S2S_COMPILE_SI: torch.compile it (rollout, batch 8, 14-step
+        sample: fp32 12.35 -> 8.48 s, bf16 8.64 -> 5.83 s). Inductor's layout optimization
+        is off: it switches convs to channels_last, which makes the GroupNorm
+        var_mean slow (13.58 s, slower than eager).
+        The environment variable, when set (0/1), overrides the YAML key; both
+        default to off.
+        Neither is a submodule of diff_model, so checkpoints keep fp32 weights
+        and their keys.
+        """
+        def _on(env, key):
+            v = os.environ.get(env)
+            return v == "1" if v is not None else bool(getattr(self.params, key, False))
+
+        if self._si_sampler is None:
+            sampler = self.diff_model.unet
+            if _on("S2S_SI_BF16", "si_sample_bf16"):
+                self._si_bf16 = sampler = BF16SamplingUNet(self.diff_model.unet)
+                print("SI UNet sampling: bf16 copy (fp32 SDE state and GroupNorm stats)")
+            if _on("S2S_COMPILE_SI", "si_sample_compile"):
+                import torch._inductor.config as inductor_config
+                inductor_config.layout_optimization = False
+                # dynamic=False: validate_crps_ssr() samples 1 member at a time,
+                # training B x members; a second batch size gets its own static
+                # graph instead of turning the training graph dynamic.
+                sampler = torch.compile(sampler, dynamic=False)
+                if self._si_bf16 is not None:
+                    sampler = _FP32InputSampler(sampler)
+                print("SI UNet sampling: torch.compile (layout_optimization=False)")
+            self._si_sampler = sampler
+        if self._si_bf16 is not None:
+            # follow the frozen UNet's train/eval mode (dropout), as the fp32 path does
+            self._si_bf16.train(self.diff_model.unet.training)
+        return self._si_sampler
 
     def _build_si_model(self):
         model = StochasticInterpolant(
@@ -173,7 +244,13 @@ class DecoderFinetuner(Trainer):
 
         Reports CRPS and Spread-Skill Ratio (SSR = spread / RMSE) at lead
         times 1, 5, 10 days for 2m_temperature, total_precipitation_24hr,
-        and geopotential@500 hPa.  Only rank-0 logs results.
+        and geopotential@500 hPa.
+
+        The ICs are valid_dataset samples 0, 4, 8, 12 on any number of GPUs
+        (the ones rank 0's validation loader gave on 4 GPUs before). They are
+        split across ranks, loaded once and kept; SI sampling uses
+        _sampling_unet() (bf16 / compiled when switched on). Rank 0 gathers
+        and logs all ICs' results.
         """
         NUM_IC = 4
         NUM_ENS = 4
@@ -199,32 +276,41 @@ class DecoderFinetuner(Trainer):
 
         self.diff_model.eval()
         device = self.device
+        ws = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        my_ics = [k for k in range(NUM_IC) if k % ws == rank]
 
-        # Collect 4 ICs from the validation loader.
-        # The validate=True loader returns:
-        #   (surf, ua, tgt_surf_steps, tgt_ua_steps, [tgt_diag_steps,] vbc, start_time)
-        # vbc shape: [B, max_lead+1, C_vbc, H, W]
-        ic_list = []
+        # Load this rank's ICs once: IC k is valid_dataset[IC_STRIDE * k], what
+        # rank 0's (unshuffled DistributedSampler) loader returned on 4 GPUs.
+        # Only the IC and the first max_steps boundaries are kept;
+        # load_targets=False skips reading the lead-time targets, which
+        # validation does not use.
+        IC_STRIDE = 4
         nvtx_push("val_collect_ics")
-        for data in self.valid_data_loader:
-            if self.params.has_diagnostic:
-                surf, ua, _tgt_surf, _tgt_ua, _tgt_diag, vbc, _t = data
-            else:
-                surf, ua, _tgt_surf, _tgt_ua, vbc, _t = data
-            surf = surf.to(device, dtype=torch.float32, non_blocking=True)
-            ua = ua.to(device, dtype=torch.float32, non_blocking=True)
-            vbc = vbc.to(device, dtype=torch.float32, non_blocking=True)
-            for b in range(surf.shape[0]):
-                ic_list.append({
-                    'surf': surf[b:b+1],
-                    'ua': ua[b:b+1],
-                    'vbc': vbc[b:b+1],  # [1, max_lead+1, C_vbc, H, W]
-                })
-                if len(ic_list) >= NUM_IC:
-                    break
-            if len(ic_list) >= NUM_IC:
-                break
+        if getattr(self, '_val_ics', None) is None:
+            ds = self.valid_dataset
+            load_targets = ds.load_targets
+            ds.load_targets = False
+            try:
+                ics = {}
+                for k in my_ics:
+                    surf, ua, vbc, _t = default_collate([ds[IC_STRIDE * k]])
+                    ics[k] = {
+                        'surf': surf.to(device, dtype=torch.float32),
+                        'ua': ua.to(device, dtype=torch.float32),
+                        'vbc': vbc[:, :max_steps].to(device, dtype=torch.float32),
+                    }
+                self._val_ics = ics   # only once every IC has loaded
+            finally:
+                ds.load_targets = load_targets
         nvtx_pop()
+        sampler = self._sampling_unet()
+        if sampler is self.diff_model.unet:
+            sampler_desc = 'fp32'
+        elif sampler is self._si_bf16:
+            sampler_desc = 'bf16'
+        else:
+            sampler_desc = ('bf16' if self._si_bf16 is not None else 'fp32') + '+compile'
 
         # Storage: results[var_label][lead_day] = list of (crps, skill, spread, rmse) per IC
         results = {}
@@ -237,8 +323,11 @@ class DecoderFinetuner(Trainer):
             var_specs.append(('z500', 'upper_air', (z500_ua_idx, z500_lev_idx)))
         for label, *_ in var_specs:
             results[label] = {d: [] for d in LEAD_DAYS}
+        per_ic = {}   # this rank's results: per_ic[k][label][lead_day] = {crps, skill, spread, ssr}
 
-        for ic in ic_list:
+        for k in my_ics:
+            ic = self._val_ics[k]
+            per_ic[k] = {label: {} for label, *_ in var_specs}
             surf0 = ic['surf']
             ua0 = ic['ua']
             vbc = ic['vbc']
@@ -263,6 +352,7 @@ class DecoderFinetuner(Trainer):
                         device=device,
                         mc_dropout=True,
                         temperature=1.5,
+                        model_diff=sampler,
                     )
                     traj_s.append(out_s)
                     traj_ua.append(out_ua)
@@ -307,16 +397,28 @@ class DecoderFinetuner(Trainer):
                     spread_std = (ens_std * w).sum() / w.sum()
                     ssr = spread_std / (rmse_proxy + 1e-8)
 
-                    results[label][lead_day].append({
+                    per_ic[k][label][lead_day] = {
                         'crps': crps_val.item(),
                         'skill': skill_val.item(),
                         'spread': spread_val.item(),
                         'ssr': ssr.item(),
-                    })
+                    }
             nvtx_pop()  # val_metrics
 
+        # Gather every rank's ICs; results lists are in IC order on all ranks.
+        gathered = [per_ic]
+        if ws > 1:
+            gathered = [None] * ws
+            dist.all_gather_object(gathered, per_ic)
+        merged = {k: r for part in gathered for k, r in part.items()}
+        for k in sorted(merged):
+            for label in merged[k]:
+                for lead_day, rec in merged[k][label].items():
+                    results[label][lead_day].append(rec)
+
         if world_rank == 0:
-            log_lines = [f"[val@{self.iters}] CRPS/SSR validation ({NUM_IC} ICs, {NUM_ENS} members)"]
+            log_lines = [f"[val@{self.iters}] CRPS/SSR validation ({NUM_IC} ICs, {NUM_ENS} members, "
+                         f"SI sampler {sampler_desc})"]
             for label, _, _ in var_specs:
                 for lead_day in LEAD_DAYS:
                     recs = results[label][lead_day]
@@ -350,6 +452,9 @@ class DecoderFinetuner(Trainer):
         num_samples = int(getattr(self.params, 'crps_ensemble_size', 2))
 
         for year_idx, loader in enumerate(self.train_data_loaders):
+            sampler = self.train_samplers[year_idx]
+            if sampler is not None:
+                sampler.set_epoch(self.epoch)
             for i, data in enumerate(timed_iter(loader)):
                 self.prof.step()
                 if self.params.mode == 'test' and i >= self.params.test_iterations:
@@ -373,10 +478,13 @@ class DecoderFinetuner(Trainer):
                         latitudes=latitudes,
                         num_samples=num_samples,
                         target_diagnostic=target_diagnostic if self.params.has_diagnostic else None,
+                        model_diff=self._sampling_unet(),
                     )
 
                 with nvtx_range("backward"):
                     self.scaler.scale(loss).backward()
+                with nvtx_range("grad_allreduce"):
+                    self._allreduce_decoder_grads()
                 with nvtx_range("optimizer"):
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(
@@ -386,17 +494,23 @@ class DecoderFinetuner(Trainer):
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
 
-                loss_val = loss.item()
+                # Logged losses: averaged over ranks, one host sync for all five.
+                logged = torch.stack([t.detach().float() for t in
+                                      (loss, crps_sfc, crps_ua, crps_diag, precip_rmse)])
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    dist.all_reduce(logged)
+                    logged /= dist.get_world_size()
+                loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse = logged.tolist()
                 if i % 100 == 0:
                     logging.info(f"[finetune] epoch={self.epoch} iter={self.iters} loss={loss_val:.4f}")
 
                 if self.wandb_enabled and world_rank == 0:
                     wandb.log({
                         'train/crps_loss': loss_val,
-                        'train/crps_surface': crps_sfc.item(),
-                        'train/crps_upper_air': crps_ua.item(),
-                        'train/crps_diagnostic': crps_diag.item(),
-                        'train/rmse_diagnostic': precip_rmse.item(),
+                        'train/crps_surface': crps_sfc,
+                        'train/crps_upper_air': crps_ua,
+                        'train/crps_diagnostic': crps_diag,
+                        'train/rmse_diagnostic': precip_rmse,
                         'lr': self.optimizer.param_groups[0]['lr'],
                     }, step=self.iters)
 
@@ -407,6 +521,36 @@ class DecoderFinetuner(Trainer):
                         self.validate_crps_ssr()
 
         return {'train_crps_loss': loss_val, 'epoch': self.epoch}
+
+    # ------------------------------------------------------------------
+    # Data parallel: diff_model is not DDP-wrapped, so ranks are kept in
+    # step by hand (one broadcast at start, one gradient all-reduce per
+    # iteration). Without this each rank trained its own decoder and only
+    # rank 0's copy was saved. RolloutFinetuner borrows both methods.
+    # ------------------------------------------------------------------
+
+    def _broadcast_model_from_rank0(self):
+        """Start every rank from rank 0's weights (frozen UNet included: without an
+        SI checkpoint it is randomly initialised with a per-rank seed)."""
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            for t in self.diff_model.state_dict().values():
+                dist.broadcast(t, src=0)
+
+    def _allreduce_decoder_grads(self):
+        """Average the (GradScaler-scaled) decoder gradients over ranks with one
+        flat all-reduce. A non-finite grad on any rank reaches all ranks, so they
+        all skip the same scaler step."""
+        if not (dist.is_initialized() and dist.get_world_size() > 1):
+            return
+        for p in self._decoder_params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+        grads = [p.grad for p in self._decoder_params]
+        flat = torch._utils._flatten_dense_tensors(grads)
+        dist.all_reduce(flat)
+        flat.div_(dist.get_world_size())
+        for g, s in zip(grads, torch._utils._unflatten_dense_tensors(flat, grads)):
+            g.copy_(s)
 
     def _save(self, name):
         if world_rank != 0:
@@ -434,6 +578,7 @@ class DecoderFinetuner(Trainer):
         logging.info(f"Resumed from {ckpt_path} (epoch={self.epoch}, iters={self.iters})")
 
     def run(self, epochs=10):
+        self._broadcast_model_from_rank0()
         for _ in range(epochs):
             logs = self.train_one_epoch_crps()
             if self.wandb_enabled and world_rank == 0:
@@ -455,9 +600,14 @@ if __name__ == '__main__':
                         help='Path to a finetune checkpoint to resume from')
     parser.add_argument('--val_every', default=200, type=int,
                         help='Save a checkpoint and run CRPS/SSR validation every N iterations')
+    parser.add_argument('--batch_size', default=None, type=int,
+                        help='Per-GPU batch size (overrides the YAML batch_size); '
+                             'global batch = batch_size x number of GPUs')
     args = parser.parse_args()
 
     params = YParams(os.path.abspath(args.yaml_config), args.config)
+    if args.batch_size:
+        params['batch_size'] = args.batch_size
 
     if hasattr(params, 'diagnostic_variables') and len(params.diagnostic_variables) > 0:
         params['has_diagnostic'] = True
@@ -502,6 +652,9 @@ if __name__ == '__main__':
     params['run_iter'] = args.run_iter
     params['log_to_wandb'] = (world_rank == 0) and params['log_to_wandb']
     params['val_every'] = args.val_every
+    if world_rank == 0:
+        logging.info(f"Batch: {params.batch_size} per GPU x {params['world_size']} GPUs "
+                     f"= global batch {params.batch_size * params['world_size']}")
 
     trainer = DecoderFinetuner(params, world_rank)
     if args.finetune_ckpt:

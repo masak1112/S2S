@@ -461,7 +461,7 @@ class ConUNet_1degV2(nn.Module):
 
 # ---------------------------------------------------------------------------
 # bf16 copy of a frozen ConUNet_1degV2, used only for no-grad SI sampling
-# (train_finetune_rollout.py, S2S_SI_BF16=1).
+# (rollout and decoder finetunes, S2S_SI_BF16=1).
 #
 # The sampler runs the UNet 14 times per sample; its kernels are mostly
 # memory-bound passes over large activations, so bf16 halves the bytes moved
@@ -521,7 +521,10 @@ class BF16SamplingUNet(nn.Module):
         self.unet = u
 
     def forward(self, x, cond, time):
-        return self.unet(x.to(torch.bfloat16), cond.to(torch.bfloat16), time).float()
+        # autocast off: the decoder finetune samples inside an fp16 autocast
+        # region, which would recast the bf16 weights and activations to fp16.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return self.unet(x.to(torch.bfloat16), cond.to(torch.bfloat16), time).float()
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,12 @@ class RolloutFinetuner(Trainer):
     # the decoder finetune: both finetune the same Pangu decoder.
     validate_crps_ssr = DecoderFinetuner.validate_crps_ssr
     _crps_scores = DecoderFinetuner._crps_scores
+    # bf16 / torch.compile SI sampler, also shared with the decoder finetune.
+    _sampling_unet = DecoderFinetuner._sampling_unet
+    # Data parallel (diff_model is not DDP-wrapped): weight broadcast at start,
+    # decoder-gradient all-reduce per iteration; needs self._decoder_params.
+    _broadcast_model_from_rank0 = DecoderFinetuner._broadcast_model_from_rank0
+    _allreduce_decoder_grads = DecoderFinetuner._allreduce_decoder_grads
 
     def __init__(self, params, world_rank, max_rollout_steps=10, rollout_step_interval=2000, initial_rollout_steps=1):
         super().__init__(params, world_rank)
@@ -118,46 +124,6 @@ class RolloutFinetuner(Trainer):
         iters_offset shifts the schedule so training begins at initial_rollout_steps."""
         steps = 1 + (self.iters + self.iters_offset) // self.rollout_step_interval
         return min(steps, self.max_rollout_steps)
-
-    # ------------------------------------------------------------------
-    # UNet used for rollout SI sampling
-    # ------------------------------------------------------------------
-
-    def _sampling_unet(self):
-        """UNet callable for rollout SI sampling, built on first use.
-
-        si_sample_bf16 (YAML) / S2S_SI_BF16: sample with a bf16 copy of the frozen UNet
-        (BF16SamplingUNet in networks/diffusion.py; x_t, the time embedding and GroupNorm statistics
-        stay fp32). The copy is a snapshot, so it is built here, after
-        --finetune_ckpt / _resume have loaded the weights.
-        si_sample_compile (YAML) / S2S_COMPILE_SI: torch.compile it (batch 8, 14-step sample: fp32
-        12.35 -> 8.48 s, bf16 8.64 -> 5.83 s). Inductor's layout optimization
-        is off: it switches convs to channels_last, which makes the GroupNorm
-        var_mean slow (13.58 s, slower than eager).
-        The environment variable, when set (0/1), overrides the YAML key; both
-        default to off.
-        Neither is a submodule of diff_model, so checkpoints keep fp32 weights
-        and their keys.
-        """
-        def _on(env, key):
-            v = os.environ.get(env)
-            return v == "1" if v is not None else bool(getattr(self.params, key, False))
-
-        if self._si_sampler is None:
-            sampler = self.diff_model.unet
-            if _on("S2S_SI_BF16", "si_sample_bf16"):
-                self._si_bf16 = sampler = BF16SamplingUNet(self.diff_model.unet)
-                print("SI UNet sampling: bf16 copy (fp32 SDE state and GroupNorm stats)")
-            if _on("S2S_COMPILE_SI", "si_sample_compile"):
-                import torch._inductor.config as inductor_config
-                inductor_config.layout_optimization = False
-                sampler = torch.compile(sampler)
-                print("SI UNet sampling: torch.compile (layout_optimization=False)")
-            self._si_sampler = sampler
-        if self._si_bf16 is not None:
-            # follow the frozen UNet's train/eval mode (dropout), as the fp32 path does
-            self._si_bf16.train(self.diff_model.unet.training)
-        return self._si_sampler
 
     # ------------------------------------------------------------------
     # Dataset — use validate=True loaders so multi-step targets are returned
@@ -560,36 +526,6 @@ class RolloutFinetuner(Trainer):
                         self.validate_crps_ssr()
 
         return {'train_crps_loss': loss_val, 'epoch': self.epoch}
-
-    # ------------------------------------------------------------------
-    # Data parallel: diff_model is not DDP-wrapped, so ranks are kept in
-    # step by hand (one broadcast at start, one gradient all-reduce per
-    # iteration). Without this each rank trained its own decoder and only
-    # rank 0's copy was saved.
-    # ------------------------------------------------------------------
-
-    def _broadcast_model_from_rank0(self):
-        """Start every rank from rank 0's weights (frozen UNet included: without an
-        SI checkpoint it is randomly initialised with a per-rank seed)."""
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            for t in self.diff_model.state_dict().values():
-                dist.broadcast(t, src=0)
-
-    def _allreduce_decoder_grads(self):
-        """Average the (GradScaler-scaled) decoder gradients over ranks with one
-        flat all-reduce. A non-finite grad on any rank reaches all ranks, so they
-        all skip the same scaler step."""
-        if not (dist.is_initialized() and dist.get_world_size() > 1):
-            return
-        for p in self._decoder_params:
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-        grads = [p.grad for p in self._decoder_params]
-        flat = torch._utils._flatten_dense_tensors(grads)
-        dist.all_reduce(flat)
-        flat.div_(dist.get_world_size())
-        for g, s in zip(grads, torch._utils._unflatten_dense_tensors(flat, grads)):
-            g.copy_(s)
 
     # ------------------------------------------------------------------
     # Checkpoint helpers

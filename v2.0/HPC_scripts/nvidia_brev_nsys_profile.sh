@@ -48,7 +48,7 @@ export WANDB_MODE=disabled
 export S2S_NVTX=1
 export S2S_FAST_KERNELS=${S2S_FAST_KERNELS:-1}
 if [ "$S2S_FAST_KERNELS" == "1" ]; then tag=fast; else tag=stock; fi
-# Rollout SI sampling: bf16 copy of the frozen UNet (tag "_bf16") and
+# Rollout and decoder SI sampling: bf16 copy of the frozen UNet (tag "_bf16") and
 # torch.compile (tag "_compile"). Defaults follow config_file
 # (si_sample_bf16 / si_sample_compile); set S2S_SI_BF16 / S2S_COMPILE_SI to
 # 0 or 1 to override for this run.
@@ -63,10 +63,17 @@ if [ "$S2S_COMPILE_SI" == "1" ]; then tag=${tag}_compile; fi
 # number of GPUs (ranks) in the report name, e.g. rollout_fast_bf16_compile_4gpu_rank0
 tag=${tag}_${NUM_TASKS_PER_NODE}gpu
 # ROLLOUT_BATCH=N: per-GPU batch for the rollout target only (--batch_size N, report
-# name suffix "_bN", e.g. rollout_fast_bf16_compile_4gpu_b1_rank0). Unset: the YAML
-# batch_size, which train_finetune_rollout.py uses per GPU.
-ROLLOUT_BATCH=${ROLLOUT_BATCH:-}
+# name suffix "_bN", e.g. rollout_fast_bf16_compile_4gpu_b1_rank0). Default 1: the
+# rollout is data parallel, so 1 per GPU on 4 GPUs keeps the global batch at 4
+# (as nvidia_brev_finetune_rollout_v6.sh); ROLLOUT_BATCH=4 gives the YAML's batch_size.
+ROLLOUT_BATCH=${ROLLOUT_BATCH:-1}
 rollout_tag=${tag}${ROLLOUT_BATCH:+_b${ROLLOUT_BATCH}}
+# DECODER_BATCH=N: the same for the decoder target (train_finetune_decoder.py
+# --batch_size N, report suffix "_bN", e.g. decoder_fast_bf16_compile_4gpu_b1_rank0).
+# Default 1: the decoder is data parallel, so 1 per GPU on 4 GPUs keeps the
+# global batch at 4.
+DECODER_BATCH=${DECODER_BATCH:-1}
+decoder_tag=${tag}${DECODER_BATCH:+_b${DECODER_BATCH}}
 export NSYS_OUTDIR=$(realpath ../profiling)/reports
 mkdir -p logs $NSYS_OUTDIR
 # Every rank goes through nsys_rank.sh; the ranks in NSYS_RANKS run under nsys
@@ -90,12 +97,12 @@ profile_diffusion() {
 profile_decoder() {
     # as nvidia_brev_finetune_decoder.sh; capture iterations 5-15, which with
     # --val_every=8 include the checkpoint save + validate_crps_ssr() at iteration 8
-    export NSYS_NAME=decoder_${tag} S2S_PROF_START=5 S2S_PROF_STOP=15
+    export NSYS_NAME=decoder_${decoder_tag} S2S_PROF_START=5 S2S_PROF_STOP=15
     python -m torch.distributed.launch --master_port=29602 --nproc_per_node=$NUM_TASKS_PER_NODE $nsys_launch \
-        ../train_finetune_decoder.py --yaml_config=$config_file --run_num=nsys_profile_${tag} --epochs=1 \
-        --val_every=8 \
-        2>&1 | tee logs/nsys_profile_decoder_${tag}_$(date +%Y%m%d_%H%M).log
-    rm -f results/S2S/finetune_nsys_profile_${tag}/training_checkpoints/*.tar
+        ../train_finetune_decoder.py --yaml_config=$config_file --run_num=nsys_profile_${decoder_tag} --epochs=1 \
+        --val_every=8 ${DECODER_BATCH:+--batch_size=$DECODER_BATCH} \
+        2>&1 | tee logs/nsys_profile_decoder_${decoder_tag}_$(date +%Y%m%d_%H%M).log
+    rm -f results/S2S/finetune_nsys_profile_${decoder_tag}/training_checkpoints/*.tar
 }
 
 profile_rollout() {
