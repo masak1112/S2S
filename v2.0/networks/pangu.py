@@ -87,6 +87,36 @@ USE_TE = False
 #         amax_compute_algo="max"
 #     )
 
+
+class TimeCondHolder:
+    """Plain (non-Module) mutable holder shared by the TimeFiLM layers of one model.
+    `value` is a (B, D) conditioning tensor, or None (all TimeFiLM layers are then no-ops)."""
+    def __init__(self):
+        self.value = None
+
+
+class TimeFiLM(nn.Module):
+    """Zero-initialised FiLM: y = x * (1 + gamma(c)) + beta(c), c = holder.value.
+    With zero init (or holder.value None) it is exactly the identity, so pretrained
+    checkpoints behave identically until the layer is trained."""
+    def __init__(self, dim, cond_dim, holder):
+        super().__init__()
+        self.fc = nn.Linear(cond_dim, 2 * dim)
+        nn.init.zeros_(self.fc.weight)
+        nn.init.zeros_(self.fc.bias)
+        self._holder = holder   # not a Module / parameter: shared reference only
+
+    def forward(self, x):
+        c = self._holder.value
+        if c is None:
+            return x
+        gamma, beta = self.fc(c.to(x.dtype)).chunk(2, dim=-1)       # (Bc, C)
+        if x.shape[0] != gamma.shape[0]:                              # B*num_samples vs B
+            r = x.shape[0] // gamma.shape[0]
+            gamma, beta = gamma.repeat_interleave(r, dim=0), beta.repeat_interleave(r, dim=0)
+        return x * (1 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+
+
 class PanguModel_Plasim(nn.Module):
     """
     Pangu A PyTorch impl of: `Pangu-Weather: A 3D High-Resolution Model for Fast and Accurate Global Weather Forecast`
@@ -335,8 +365,19 @@ class PanguModel_Plasim(nn.Module):
         
         
 
+        # Optional time conditioning of the decoder (upsample + layer4) via zero-init FiLM.
+        # time_cond_dim = 0 (default) builds exactly the original model, so old checkpoints load strictly.
+        self.time_cond_dim = int(getattr(params, 'time_cond_dim', 0) or 0)
+        if self.time_cond_dim > 0:
+            self.time_holder = TimeCondHolder()
+            self.time_embed = nn.Sequential(nn.Linear(1, self.time_cond_dim), nn.SiLU(),
+                                            nn.Linear(self.time_cond_dim, self.time_cond_dim))
+        else:
+            self.time_holder = None
+
         self.upsample = UpSample(embed_dim * params.updown_scale_factor, embed_dim, downscale_resolution, 
-                                 (self.patchembed3d.output_size[0]+1+1*self.upper_air_boundary, self.patchembed3d.output_size[1], self.patchembed3d.output_size[2]))
+                                 (self.patchembed3d.output_size[0]+1+1*self.upper_air_boundary, self.patchembed3d.output_size[1], self.patchembed3d.output_size[2]),
+                                 time_holder=self.time_holder, time_cond_dim=self.time_cond_dim)
         
         self.layer4 = EarthSpecificLayer(
             dim=embed_dim,
@@ -347,7 +388,8 @@ class PanguModel_Plasim(nn.Module):
             drop_path=drop_path[depths_cumsum[2]:],
             vertical_windowing=params.vertical_windowing,
             checkpointing = self.checkpointing,
-            use_reentrant = self.use_reentrant)
+            use_reentrant = self.use_reentrant,
+            time_holder=self.time_holder, time_cond_dim=self.time_cond_dim)
         
         
         # The outputs of the 2nd encoder layer and the 7th decoder layer are concatenated along the channel dimension.
@@ -383,6 +425,22 @@ class PanguModel_Plasim(nn.Module):
             self.patchrecovery2d = PatchRecovery2D(params.horizontal_resolution, params.patch_size[1:], 2 * embed_dim, self.num_surface_vars + self.num_diagnostic_vars + self.num_land_vars + self.num_ocean_vars)
             self.patchrecovery3d = PatchRecovery3D(self.atmo_resolution, params.patch_size, 2 * embed_dim, self.num_atmo_vars)
 
+
+    # time of the state being decoded, as a normalised scalar: (decimal year - 2000) / 20
+    @staticmethod
+    def normalise_decimal_year(decimal_year):
+        return (decimal_year - 2000.0) / 20.0
+
+    def set_time(self, t_norm):
+        """t_norm: (B,) normalised decimal year. Embeds it (with grad) and activates the FiLM layers."""
+        if self.time_holder is None:
+            return
+        t = t_norm.reshape(-1, 1).to(self.time_embed[0].weight.dtype)
+        self.time_holder.value = self.time_embed(t)
+
+    def clear_time(self):
+        if self.time_holder is not None:
+            self.time_holder.value = None
 
     def forward(self, surface_in, constant_boundary, varying_boundary, upper_air_in, train = False, vae_inputs=None):
         """
@@ -698,9 +756,10 @@ class UpSample(nn.Module):
         output_resolution (tuple[int]): [pressure levels, latitude, longitude]
     """
 
-    def __init__(self, in_dim, out_dim, input_resolution, output_resolution, upsample_factor=2):
+    def __init__(self, in_dim, out_dim, input_resolution, output_resolution, upsample_factor=2, time_holder=None, time_cond_dim=0):
         super().__init__()
         self.upsample_factor = upsample_factor
+        self.film = TimeFiLM(out_dim, time_cond_dim, time_holder) if time_holder is not None else None
 
         if USE_TE:
             self.linear1 = te.Linear(in_dim, out_dim * (upsample_factor ** 2), bias=False)
@@ -740,6 +799,8 @@ class UpSample(nn.Module):
         x = x[:, :out_pl, pad_top: self.upsample_factor * in_lat - pad_bottom, pad_left: self.upsample_factor * in_lon - pad_right, :]
         x = x.reshape(x.shape[0], x.shape[1] * x.shape[2] * x.shape[3], x.shape[4])
         x = self.norm(x)
+        if self.film is not None:
+            x = self.film(x)
         x = self.linear2(x)
         return x
     
@@ -765,7 +826,7 @@ class EarthSpecificLayer(nn.Module): #BasicLayer(nn.Module):
 
     def __init__(self, dim, input_resolution, depth, num_heads, window_size, mlp_ratio=4., qkv_bias=True, qk_scale=None,
                  drop=0., attn_drop=0., drop_path=0., norm_layer = nn.LayerNorm, vertical_windowing = True, checkpointing = 0,
-                 use_reentrant = False): # Using TE here is not working. 
+                 use_reentrant = False, time_holder=None, time_cond_dim=0): # Using TE here is not working. 
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
@@ -780,7 +841,8 @@ class EarthSpecificLayer(nn.Module): #BasicLayer(nn.Module):
                                shift_size=(0, 0, 0) if i % 2 == 0 else None, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias,
                                qk_scale=qk_scale, drop=drop, attn_drop=attn_drop,
                                drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,
-                               norm_layer=norm_layer, vertical_windowing = vertical_windowing)
+                               norm_layer=norm_layer, vertical_windowing = vertical_windowing,
+                               time_holder=time_holder, time_cond_dim=time_cond_dim)
             for i in range(depth)
         ])
 
@@ -931,7 +993,7 @@ class EarthSpecificBlock(nn.Module):
 
     def __init__(self, dim, input_resolution, num_heads, window_size=None, shift_size=None, mlp_ratio=4.,
                  qkv_bias=True, qk_scale=None, drop=0., attn_drop=0., drop_path=0., act_layer=nn.GELU, norm_layer = nn.LayerNorm,
-                 vertical_windowing = True): 
+                 vertical_windowing = True, time_holder=None, time_cond_dim=0): 
         super().__init__()
         window_size = (2, 6, 12) if window_size is None else window_size
         if vertical_windowing:
@@ -951,6 +1013,8 @@ class EarthSpecificBlock(nn.Module):
 
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
+        self.film1 = TimeFiLM(dim, time_cond_dim, time_holder) if time_holder is not None else None
+        self.film2 = TimeFiLM(dim, time_cond_dim, time_holder) if time_holder is not None else None
 
         padding = get_pad3d(input_resolution, window_size)
         self.pad = nn.ZeroPad3d(padding)
@@ -993,6 +1057,8 @@ class EarthSpecificBlock(nn.Module):
             x = self.norm1(x.contiguous())
         else:
             x = self.norm1(x)
+        if self.film1 is not None:
+            x = self.film1(x)
         x = x.view(B, Pl, Lat, Lon, C)
 
         # start pad
@@ -1032,10 +1098,10 @@ class EarthSpecificBlock(nn.Module):
         x = x.reshape(B, Pl * Lat * Lon, C)
         x = shortcut + self.drop_path(x)
 
-        if USE_TE:
-            x = x + self.drop_path(self.mlp(self.norm2(x.contiguous())))
-        else:
-            x = x + self.drop_path(self.mlp(self.norm2(x)))
+        h = self.norm2(x.contiguous()) if USE_TE else self.norm2(x)
+        if self.film2 is not None:
+            h = self.film2(h)
+        x = x + self.drop_path(self.mlp(h))
 
         return x
 

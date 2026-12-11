@@ -21,6 +21,7 @@
 # Usage:  sbatch dsi_h100_finetune_rollout.sh
 #   env:  RUN_NUM (default finetune_rollout_crps_dsi_fresh), PORT (default 29504)
 #         FINETUNE_CKPT  resume from a rollout checkpoint (passes --finetune_ckpt)
+#         RESUME_RUN     resume from the newest readable checkpoint of that earlier run_num
 # Output: results/S2S/rollout_finetune_<run_num>/training_checkpoints/
 set -o pipefail   # a crashed python fails the job instead of tee returning 0
 
@@ -39,6 +40,21 @@ cd /net/spaces/monsoon/bing/S2S/v2.0/HPC_scripts || exit 1
 
 config_file=../config/exp16_dsi_v2.yaml
 run_num=${RUN_NUM:-finetune_rollout_crps_dsi_fresh}
+
+# RESUME_RUN=<run_num of an earlier run>: continue from its newest readable checkpoint (resolved when
+# this job starts, so it works as a dependent job). The newest file by mtime is tried first; one that
+# fails to load (e.g. a save cut off by the time limit) is skipped.
+if [[ -z "$FINETUNE_CKPT" && -n "$RESUME_RUN" ]]; then
+  ckdir=results/S2S/rollout_finetune_${RESUME_RUN}/training_checkpoints
+  for f in $(ls -t $ckdir/rollout_ckpt_*.tar $ckdir/rollout_last.tar 2>/dev/null); do
+    if python -c "import sys,torch; torch.load(sys.argv[1], map_location='cpu', weights_only=False)" "$f" 2>/dev/null; then
+      FINETUNE_CKPT=$(readlink -f "$f"); break
+    fi
+    echo "skipping unreadable checkpoint: $f"
+  done
+  [[ -n "$FINETUNE_CKPT" ]] || { echo "ABORT: no readable checkpoint in $ckdir"; exit 1; }
+fi
+echo "finetune_ckpt=${FINETUNE_CKPT:-<none, fresh start>}"
 EXTRA=""
 [[ -n "$FINETUNE_CKPT" ]] && EXTRA="--finetune_ckpt=$FINETUNE_CKPT"
 
@@ -60,6 +76,6 @@ python -m torch.distributed.run --master_port=${PORT:-29504} --nproc_per_node=$N
     --initial_rollout_steps=1 \
     --val_every=200 \
     --sst_weight=0.1 \
-    --sst_bias_weight=0.05 \
+    --sst_bias_weight=0.5 \
     $EXTRA \
     2>&1 | tee $log

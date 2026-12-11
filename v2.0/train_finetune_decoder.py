@@ -28,6 +28,7 @@ from train import Trainer
 from utils import logging_utils
 from utils.YParams import YParams
 from utils.profiling import nvtx_range, nvtx_push, nvtx_pop, timed_iter, ProfileWindow
+from utils.time_cond import decimal_year
 
 if not dist.is_initialized():
     dist.init_process_group(backend='nccl', init_method='env://')
@@ -177,7 +178,8 @@ class DecoderFinetuner(Trainer):
         """
         NUM_IC = 4
         NUM_ENS = 4
-        LEAD_DAYS = [1, 5, 10]
+        # Subclasses can set self.val_lead_days (e.g. add 20 and 42); default stays 1/5/10.
+        LEAD_DAYS = list(getattr(self, 'val_lead_days', [1, 5, 10]))
         timedelta_h = int(getattr(self.params, 'timedelta_hours', 24))
         lead_steps = [d * 24 // timedelta_h for d in LEAD_DAYS]
         max_steps = max(lead_steps)
@@ -203,13 +205,27 @@ class DecoderFinetuner(Trainer):
         # SST bias setup: ocean-only, lat-weighted, in K. The land_sea_mask is constant-boundary
         # channel (standardised, two distinct values): ocean = lower half.
         sst_idx_sfc = surf_vars.index('sea_surface_temperature') if 'sea_surface_temperature' in surf_vars else None
+        skin_idx_sfc = surf_vars.index('skin_temperature') if 'skin_temperature' in surf_vars else None
         sst_bias = {d: [] for d in LEAD_DAYS}
-        if sst_idx_sfc is not None:
+        val_fill_specs = []   # [(channel, valid[H, W] bool, fill_standardised)] for the feedback fill
+        if sst_idx_sfc is not None or skin_idx_sfc is not None:
             cb_names = list(getattr(self.params, 'constant_boundary_variables', []))
             lsm = self.constant_boundary_data[0, cb_names.index('land_sea_mask') if 'land_sea_mask' in cb_names else 0]
             ocean = (lsm < 0.5 * (lsm.min() + lsm.max())).float()  # [H, W]
-            ocean_w = lat_weights.to(device).view(-1, 1) * ocean
-            sst_std = self.valid_dataset.surface_std[sst_idx_sfc].item()  # bias is a difference: mean cancels
+            if sst_idx_sfc is not None:
+                ocean_w = lat_weights.to(device).view(-1, 1) * ocean
+                sst_std = self.valid_dataset.surface_std[sst_idx_sfc].item()  # bias is a difference: mean cancels
+            # Optional (set self.val_fill_land_sst): feed SST over land and skin temperature over
+            # ocean back as the 270 K mask fill, as in rollout training.
+            if getattr(self, 'val_fill_land_sst', False):
+                for var, k, valid in (('sea_surface_temperature', sst_idx_sfc, ocean.bool()),
+                                      ('skin_temperature', skin_idx_sfc, ~ocean.bool())):
+                    if k is None:
+                        continue
+                    fill_K = float(self.params.mask_fill[var])
+                    mean_k = self.valid_dataset.surface_mean.reshape(-1)[k].item()
+                    std_k = self.valid_dataset.surface_std.reshape(-1)[k].item()
+                    val_fill_specs.append((k, valid, (fill_K - mean_k) / std_k))
 
         # Collect 4 ICs from the validation loader.
         # The validate=True loader returns:
@@ -217,26 +233,36 @@ class DecoderFinetuner(Trainer):
         # vbc shape: [B, max_lead+1, C_vbc, H, W]
         ic_list = []
         nvtx_push("val_collect_ics")
-        for data in self.valid_data_loader:
-            if self.params.has_diagnostic:
-                surf, ua, tgt_surf, _tgt_ua, _tgt_diag, vbc, _t = data
-            else:
-                surf, ua, tgt_surf, _tgt_ua, vbc, _t = data
-            tgt_surf = tgt_surf.to(device, dtype=torch.float32, non_blocking=True)
-            surf = surf.to(device, dtype=torch.float32, non_blocking=True)
-            ua = ua.to(device, dtype=torch.float32, non_blocking=True)
-            vbc = vbc.to(device, dtype=torch.float32, non_blocking=True)
-            for b in range(surf.shape[0]):
-                ic_list.append({
-                    'surf': surf[b:b+1],
-                    'ua': ua[b:b+1],
-                    'vbc': vbc[b:b+1],  # [1, max_lead+1, C_vbc, H, W]
-                    'tgt_surf': tgt_surf[b:b+1],  # [1, steps, C_sfc, H, W] standardised truth
-                })
+        # The dataset reads params.forecast_lead_times live and loads that many targets/boundaries.
+        # Raise it only while collecting the validation ICs (loader workers are forked per iterator,
+        # so the training loader keeps its own value), then restore it.
+        saved_lead_times = self.params.forecast_lead_times
+        if max_steps > max(saved_lead_times):
+            self.params['forecast_lead_times'] = [max_steps]
+        try:
+            for data in self.valid_data_loader:
+                if self.params.has_diagnostic:
+                    surf, ua, tgt_surf, _tgt_ua, _tgt_diag, vbc, _t = data
+                else:
+                    surf, ua, tgt_surf, _tgt_ua, vbc, _t = data
+                tgt_surf = tgt_surf.to(device, dtype=torch.float32, non_blocking=True)
+                surf = surf.to(device, dtype=torch.float32, non_blocking=True)
+                ua = ua.to(device, dtype=torch.float32, non_blocking=True)
+                vbc = vbc.to(device, dtype=torch.float32, non_blocking=True)
+                for b in range(surf.shape[0]):
+                    ic_list.append({
+                        'surf': surf[b:b+1],
+                        'ua': ua[b:b+1],
+                        'vbc': vbc[b:b+1],  # [1, max_lead+1, C_vbc, H, W]
+                        'tgt_surf': tgt_surf[b:b+1],  # [1, steps, C_sfc, H, W] standardised truth
+                        't0': _t[b:b+1],              # [1, 4] year, month, day, hour of the IC
+                    })
+                    if len(ic_list) >= NUM_IC:
+                        break
                 if len(ic_list) >= NUM_IC:
                     break
-            if len(ic_list) >= NUM_IC:
-                break
+        finally:
+            self.params['forecast_lead_times'] = saved_lead_times
         nvtx_pop()
 
         # Storage: results[var_label][lead_day] = list of (crps, skill, spread, rmse) per IC
@@ -268,6 +294,11 @@ class DecoderFinetuner(Trainer):
                 traj_s, traj_ua, traj_d = [], [], []
                 for step in range(max_steps):
                     nvtx_push("val_base_step")
+                    if getattr(self.diff_model.model_det, 'time_holder', None) is not None:
+                        # optional time conditioning (only when the model was built with time_cond_dim > 0)
+                        _tv = decimal_year(ic['t0'], (step + 1) * self.params.timedelta_hours // 24)
+                        self.diff_model.model_det.set_time(
+                            self.diff_model.model_det.normalise_decimal_year(_tv).to(device))
                     out_s, out_ua, out_d = self.diff_model.prediction(
                         surface_in=s_cur,
                         constant_boundary=self.constant_boundary_data[:1],
@@ -281,6 +312,13 @@ class DecoderFinetuner(Trainer):
                     traj_ua.append(out_ua)
                     traj_d.append(out_d)
                     s_cur, ua_cur = out_s, out_ua
+                    if val_fill_specs:
+                        # next-step input: masked SST / skin temperature = 270 K fill (traj_s above
+                        # keeps the raw output)
+                        s_cur = s_cur.clone()
+                        for k_, valid_, fill_ in val_fill_specs:
+                            s_cur[:, k_] = torch.where(valid_.unsqueeze(0), s_cur[:, k_],
+                                                       torch.full_like(s_cur[:, k_], fill_))
                     nvtx_pop()
 
                 ens_surf.append(torch.stack(traj_s, dim=1))    # [1, steps, C_sfc, H, W]

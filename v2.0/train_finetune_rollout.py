@@ -34,12 +34,27 @@ from train_finetune_decoder import DecoderFinetuner
 from utils import logging_utils
 from utils.YParams import YParams
 from utils.losses import Latitude_weighted_CRPSLoss
+from utils.time_cond import decimal_year
 from utils.profiling import nvtx_range, nvtx_push, nvtx_pop, timed_iter, ProfileWindow
 
 if not dist.is_initialized():
     dist.init_process_group(backend='nccl', init_method='env://')
 
 world_rank = dist.get_rank()
+
+
+def _is_new_time_key(k):
+    return '.film' in k or k.startswith('film') or k.startswith('model_det.time_embed') or k.startswith('time_embed')
+
+
+def load_state_allow_time_keys(module, state):
+    """load_state_dict(strict=False), but fail unless the ONLY missing keys are the new
+    time-conditioning ones (FiLM layers / time_embed) and nothing is unexpected."""
+    res = module.load_state_dict(state, strict=False)
+    bad_missing = [k for k in res.missing_keys if not _is_new_time_key(k)]
+    if bad_missing or res.unexpected_keys:
+        raise RuntimeError(f"checkpoint mismatch: missing={bad_missing[:5]} unexpected={list(res.unexpected_keys)[:5]}")
+    return [k for k in res.missing_keys if _is_new_time_key(k)]
 
 
 class RolloutFinetuner(Trainer):
@@ -54,6 +69,10 @@ class RolloutFinetuner(Trainer):
         self.max_rollout_steps = max_rollout_steps
         # Run validate_crps_ssr() every N iterations (0 = never, as before).
         self.val_every = int(getattr(params, 'val_every', 0))
+        # Validation leads (days); 20 and 42 give the long-lead SST drift (cf. FuXi/IFS bias plots).
+        self.val_lead_days = [1, 5, 10, 20, 42]
+        # Validation rollout also feeds the masked SST / skin temperature back as the 270 K fill.
+        self.val_fill_land_sst = True
         self.rollout_step_interval = rollout_step_interval
         # Offset so the schedule starts at initial_rollout_steps from iteration 0.
         # current_rollout_steps = 1 + (iters + iters_offset) // interval
@@ -83,6 +102,10 @@ class RolloutFinetuner(Trainer):
             self.diff_model.model_det.patchrecovery2d,
             self.diff_model.model_det.patchrecovery3d,
         ]
+        self.use_time_cond = getattr(self.diff_model.model_det, 'time_holder', None) is not None
+        if self.use_time_cond:
+            decoder_modules.append(self.diff_model.model_det.time_embed)   # FiLM layers sit inside upsample/layer4
+            logging.info(f"Time conditioning ON (time_cond_dim={self.diff_model.model_det.time_cond_dim})")
         for mod in decoder_modules:
             for p in mod.parameters():
                 p.requires_grad = True
@@ -106,7 +129,7 @@ class RolloutFinetuner(Trainer):
         if self.wandb_enabled and world_rank == 0:
             wandb.define_metric('iters')
             for key in ('train/crps_loss', 'train/crps_surface', 'train/crps_upper_air',
-                        'train/crps_diagnostic', 'train/rmse_diagnostic', 'train/rollout_steps', 'train/sst_crps', 'train/sst_bias_abs', 'lr'):
+                        'train/crps_diagnostic', 'train/rmse_diagnostic', 'train/rollout_steps', 'train/sst_crps', 'train/sst_bias_abs', 'train/sst_bias_abs_K', 'lr'):
                 wandb.define_metric(key, step_metric='iters')
 
     # ------------------------------------------------------------------
@@ -192,7 +215,8 @@ class RolloutFinetuner(Trainer):
         # The dataset loads forecast_lead_times[-1] targets (+ boundaries) per
         # sample; the config's 45 is for inference. The rollout never uses more
         # than max_rollout_steps of them, and each extra target is a 26 MB read.
-        # Validation rolls out to 10 days, so it needs at least 10.
+        # Validation's longer lead times are loaded only while it runs (see validate_crps_ssr),
+        # so the training loader reads just 10 targets per sample.
         self.params['forecast_lead_times'] = [max(self.max_rollout_steps,
                                                   10 if self.val_every > 0 else 0)]
 
@@ -243,6 +267,7 @@ class RolloutFinetuner(Trainer):
         else:
             surf, ua, tgt_sfc, tgt_ua, vbc, _t = data
             tgt_diag = None
+        self._last_start_time = _t   # (B, 4) [year, month, day, hour] of the initial condition
 
         surf    = surf.to(dev,    dtype=f32, non_blocking=True)
         ua      = ua.to(dev,      dtype=f32, non_blocking=True)
@@ -266,15 +291,19 @@ class RolloutFinetuner(Trainer):
         return model
 
     def _load_si_checkpoint(self):
-        def _load(path, module):
+        def _load(path, module, allow_time_keys=False):
             ckpt = torch.load(path, map_location=f'cuda:{self.params.local_rank}', weights_only=False)
             state = ckpt['model_state']
             if any(k.startswith('module.') for k in state):
                 state = OrderedDict((k[7:], v) for k, v in state.items())
-            module.load_state_dict(state, strict=True)
+            if allow_time_keys and int(getattr(self.params, 'time_cond_dim', 0) or 0) > 0:
+                new = load_state_allow_time_keys(module, state)
+                logging.info(f"{path}: loaded; {len(new)} new time-conditioning tensors left at init")
+            else:
+                module.load_state_dict(state, strict=True)
 
         _load(self.params.checkpoint_path_vae_c1, self.diff_model.encoder)
-        _load(self.params.checkpoint_path_det, self.diff_model.model_det)
+        _load(self.params.checkpoint_path_det, self.diff_model.model_det, allow_time_keys=True)
 
         si_ckpt_path = getattr(self.params, 'checkpoint_path_diff', None)
         if si_ckpt_path and os.path.isfile(si_ckpt_path):
@@ -296,10 +325,13 @@ class RolloutFinetuner(Trainer):
         return torch.from_numpy(np.array(self.params.lat)).float()
 
     def _sst_ocean_mask(self):
-        """Bool mask [C_sfc, H, W] for the surface CRPS: True everywhere except SST over land.
+        """Bool mask [C_sfc, H, W] for the surface CRPS: False where a channel only holds the fill.
 
-        SST over land is a constant fill value, so including it only dilutes the ocean error.
-        Returns None when disabled (params.sst_ocean_only False) or SST is not predicted.
+        SST is real over ocean only and skin_temperature over land only; elsewhere each holds the
+        constant 270 K mask fill, so including those pixels only dilutes the real error.
+        Returns None when disabled (params.sst_ocean_only False) or neither variable is predicted.
+        Also builds self._fill_specs = [(channel, valid[H, W], fill_standardised)] for the
+        next-step feedback (see _fill_masked_surface).
         """
         if getattr(self, '_sst_mask_built', False):
             return self._sst_mask
@@ -307,22 +339,53 @@ class RolloutFinetuner(Trainer):
         self._sst_mask = None
         self._sst_idx = None
         self._ocean = None
-        surf_vars = list(self.train_datasets[0].surface_variables)
-        if 'sea_surface_temperature' not in surf_vars:
+        self._fill_specs = []
+        ds = self.train_datasets[0]
+        surf_vars = list(ds.surface_variables)
+        if not any(v in surf_vars for v in ('sea_surface_temperature', 'skin_temperature')):
             return None
         cb_names = list(getattr(self.params, 'constant_boundary_variables', []))
         lsm = self.constant_boundary_data[0, cb_names.index('land_sea_mask') if 'land_sea_mask' in cb_names else 0]
         # standardised land_sea_mask has two values; ocean = lower one
         ocean = lsm < 0.5 * (lsm.min() + lsm.max())                        # [H, W]
-        self._sst_idx = surf_vars.index('sea_surface_temperature')
-        self._ocean = ocean
+        if 'sea_surface_temperature' in surf_vars:
+            self._sst_idx = surf_vars.index('sea_surface_temperature')
+            self._ocean = ocean
         if not bool(getattr(self.params, 'sst_ocean_only', True)):
             return None
         mask = torch.ones(len(surf_vars), *ocean.shape, dtype=torch.bool, device=self.device)
-        mask[self._sst_idx] = ocean
+        for var, valid in (('sea_surface_temperature', ocean), ('skin_temperature', ~ocean)):
+            if var not in surf_vars:
+                continue
+            k = surf_vars.index(var)
+            mask[k] = valid
+            fill_K = float(self.params.mask_fill[var])
+            fill = (fill_K - float(ds.surface_mean.reshape(-1)[k])) / float(ds.surface_std.reshape(-1)[k])
+            self._fill_specs.append((k, valid, fill))
+            print(f"{var} CRPS restricted to {'ocean' if var.startswith('sea') else 'land'} "
+                  f"({int(valid.sum())}/{valid.numel()} pixels); fed back as {fill_K:.0f} K elsewhere")
         self._sst_mask = mask
-        print(f"SST CRPS restricted to ocean ({int(ocean.sum())}/{ocean.numel()} pixels)")
         return mask
+
+    def _fill_masked_surface(self, surf):
+        """Set SST over land and skin_temperature over ocean to the 270 K mask fill (standardised).
+
+        surf: [B, C_sfc, H, W] standardised surface state fed to the next rollout step.
+        """
+        self._sst_ocean_mask()
+        if not self._fill_specs:
+            return surf
+        surf = surf.clone()
+        for k, valid, fill in self._fill_specs:
+            surf[:, k] = torch.where(valid.unsqueeze(0), surf[:, k], torch.full_like(surf[:, k], fill))
+        return surf
+
+    def _sst_std_K(self):
+        """Std (K) of sea_surface_temperature used to standardise the data; 1.0 if SST is not predicted."""
+        self._sst_ocean_mask()
+        if self._sst_idx is None:
+            return 1.0
+        return float(self.train_datasets[0].surface_std.reshape(-1)[self._sst_idx])
 
     def _sst_extra_loss(self, pred_sfc, tgt_sfc_rep, latitudes, num_samples):
         """Optional extra SST terms (ocean only); returns (loss, crps_sst, bias_abs).
@@ -429,6 +492,11 @@ class RolloutFinetuner(Trainer):
 
             # Decoder — gradients flow here
             with nvtx_range("decode_and_loss"), autocast(device_type='cuda', dtype=torch.float16):
+                if self.use_time_cond:
+                    # valid time of the state being predicted = start + (step+1) days
+                    t_valid = decimal_year(self._last_start_time, (step + 1) * self.params.timedelta_hours // 24)
+                    t_norm = self.diff_model.model_det.normalise_decimal_year(t_valid).to(self.device)
+                    self.diff_model.model_det.set_time(t_norm)
                 Pl_est, Lat_est, Lon_est = self.diff_model.model_det.EST_input_resolution
                 x_dec = x_si.reshape(BS, -1, 240 * self.params.updown_scale_factor)
                 x_dec = self.diff_model.model_det.upsample(x_dec)
@@ -521,17 +589,17 @@ class RolloutFinetuner(Trainer):
                 pred_ua_sel  = pred_ua.reshape(
                     -1, num_samples, *pred_ua.shape[1:])[:, rand_member]
             s_cur  = pred_sfc_sel.detach().float()
-            # SST over land carries no loss (see _sst_ocean_mask), so keep it at its initial
-            # (fill) value instead of feeding the unconstrained decoder output back in.
-            # The mask is False only at SST-over-land pixels.
-            if self._sst_mask is not None:
-                s_cur = torch.where(self._sst_mask.unsqueeze(0), s_cur, surface_in)
+            # SST over land and skin temperature over ocean carry no loss (see _sst_ocean_mask),
+            # so feed them back as the 270 K fill instead of the unconstrained decoder output.
+            s_cur = self._fill_masked_surface(s_cur)
             ua_cur = pred_ua_sel.detach().float()
 
             # Free this step's decoder graph before next step's SI sampling.
             del x_si, x_dec, skip, skip_expanded, output, output_surface, output_upper_air
             del output_2D, pred_sfc, pred_ua, pred_diag, step_loss, crps_sfc, crps_ua
             del crps_diag, precip_rmse
+            if self.use_time_cond:
+                self.diff_model.model_det.clear_time()   # drop this step's embedding graph
             # No torch.cuda.empty_cache() here: with expandable_segments every
             # call unmapped the cached memory and the next step mapped it back
             # (~1 s per call, two calls per rollout step).
@@ -553,12 +621,16 @@ class RolloutFinetuner(Trainer):
         loss_val = 0.0
 
         for year_idx, loader in enumerate(self.train_data_loaders):
+            if self._reached_max_iters():
+                break
             sampler = self.train_samplers[year_idx]
             if sampler is not None:
                 sampler.set_epoch(self.epoch)
             for i, data in enumerate(timed_iter(loader)):
                 self.prof.step()
                 if self.params.mode == 'test' and i >= self.params.test_iterations:
+                    break
+                if self._reached_max_iters():
                     break
 
                 self.iters += 1
@@ -610,10 +682,11 @@ class RolloutFinetuner(Trainer):
                     dist.all_reduce(logged)
                     loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse = (
                         logged / dist.get_world_size()).tolist()
-                if i % 100 == 0:
+                if i % 100 == 0 or self.params.mode == 'test':
                     logging.info(
                         f"[rollout-finetune] epoch={self.epoch} iter={self.iters} "
-                        f"rollout_steps={num_rollout} loss={loss_val:.4f}"
+                        f"rollout_steps={num_rollout} loss={loss_val:.4f} "
+                        f"peak_mem={torch.cuda.max_memory_allocated() / 2**30:.1f}GiB"
                     )
 
                 if self.wandb_enabled and world_rank == 0:
@@ -626,6 +699,8 @@ class RolloutFinetuner(Trainer):
                         'train/rollout_steps':    num_rollout,
                         'train/sst_crps':         self._sst_stats['crps_sst'],
                         'train/sst_bias_abs':     self._sst_stats['bias_abs'],
+                        # bias is a difference, so the mean cancels: K = standardised * SST std
+                        'train/sst_bias_abs_K':   self._sst_stats['bias_abs'] * self._sst_std_K(),
                         'lr': self.optimizer.param_groups[0]['lr'],
                     }, step=self.iters)
 
@@ -699,9 +774,14 @@ class RolloutFinetuner(Trainer):
         logging.info(f"Resumed from {ckpt_path} (epoch={self.epoch}, iters={self.iters}, "
                      f"rollout_steps={self.current_rollout_steps})")
 
+    max_iters = 0   # >0: stop training once this many iterations are done (set from --max_iters)
+
+    def _reached_max_iters(self):
+        return self.max_iters > 0 and self.iters >= self.max_iters
+
     def run(self, epochs=10):
         self._broadcast_model_from_rank0()
-        while self.epoch < epochs:
+        while self.epoch < epochs and not self._reached_max_iters():
             logs = self.train_one_epoch_rollout()
             if self.wandb_enabled and world_rank == 0:
                 wandb.log(logs, step=self.epoch)
@@ -724,6 +804,14 @@ if __name__ == '__main__':
                         help='Increase rollout steps by 1 every N iterations')
     parser.add_argument('--initial_rollout_steps', default=1, type=int,
                         help='Rollout step count to start from (default 1)')
+    parser.add_argument('--time_cond_dim',        default=0, type=int,
+                        help='>0 adds zero-init time (decimal year) FiLM conditioning to the decoder (upsample + layer4)')
+    parser.add_argument('--max_iters',            default=0, type=int,
+                        help='stop once the (resumed) iteration counter reaches this value (0 = no limit)')
+    parser.add_argument('--init_ckpt',            default=None, type=str,
+                        help='start from this checkpoint\'s MODEL weights only (no optimizer/epoch/iters; new '
+                             'time-conditioning keys may be missing). Use instead of --finetune_ckpt when the '
+                             'architecture gained parameters.')
     parser.add_argument('--finetune_ckpt',        default=None, type=str,
                         help='Path to a rollout checkpoint to resume from')
     parser.add_argument('--val_every',            default=0, type=int,
@@ -787,6 +875,7 @@ if __name__ == '__main__':
     params['resuming']              = False
     params['run_iter']              = args.run_iter
     params['val_every']             = args.val_every
+    params['time_cond_dim']         = args.time_cond_dim
     params['sst_weight']            = args.sst_weight
     params['sst_bias_weight']       = args.sst_bias_weight
     params['log_to_wandb']         = (world_rank == 0) and params['log_to_wandb']
@@ -803,6 +892,16 @@ if __name__ == '__main__':
         rollout_step_interval=args.rollout_step_interval,
         initial_rollout_steps=args.initial_rollout_steps,
     )
+    if args.init_ckpt:
+        assert not args.finetune_ckpt, "use either --init_ckpt or --finetune_ckpt"
+        ckpt = torch.load(args.init_ckpt, map_location=f'cuda:{params.local_rank}', weights_only=False)
+        state = ckpt['model_state']
+        if any(k.startswith('module.') for k in state):
+            state = OrderedDict((k[7:], v) for k, v in state.items())
+        new_keys = load_state_allow_time_keys(trainer.diff_model, state)
+        trainer.diff_model._encoder_param_checksums = trainer.diff_model._snapshot_encoder_params()
+        logging.info(f"Initialised model weights from {args.init_ckpt} (its epoch={ckpt.get('epoch')}, "
+                     f"iters={ckpt.get('iters')}); optimizer/epoch/iters start fresh; {len(new_keys)} new tensors at init")
     if args.finetune_ckpt:
         ckpt = torch.load(args.finetune_ckpt, map_location=f'cuda:{params.local_rank}', weights_only=False)
         state = ckpt['model_state']
@@ -817,5 +916,8 @@ if __name__ == '__main__':
         trainer.iters = ckpt.get('iters', 0)
         logging.info(f"Resumed from {args.finetune_ckpt} "
                      f"(epoch={trainer.epoch}, iters={trainer.iters}, lr={target_lr})")
+    trainer.max_iters = int(args.max_iters)
+    if trainer.max_iters:
+        logging.info(f"max_iters={trainer.max_iters} (currently at iteration {trainer.iters})")
     trainer.run(epochs=trainer.epoch + args.epochs)
     logging.info('Rollout fine-tuning DONE — rank %d' % world_rank)

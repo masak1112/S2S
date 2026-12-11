@@ -71,12 +71,17 @@ from train import Trainer
 from utils import logging_utils
 from utils.YParams import YParams
 from utils.profiling import nvtx_range, nvtx_push, nvtx_pop, ProfileWindow
+from utils.time_cond import decimal_year
 
 if not dist.is_initialized():
-    dist.init_process_group(backend='nccl', init_method='env://')
+    dist.init_process_group(backend='nccl', init_method='env://', timeout=timedelta(hours=3))
 
 world_rank = dist.get_rank()
 world_size = dist.get_world_size()
+
+
+def _is_new_time_key(k):
+    return '.film' in k or k.startswith('film') or 'time_embed' in k
 
 
 class PostprocessInference(Trainer):
@@ -88,8 +93,25 @@ class PostprocessInference(Trainer):
                  years: list | None = None, max_dates: int | None = None,
                  save_vars: list | None = None, overwrite: bool = False,
                  base_latent: str = 'si', mc_dropout: bool | None = None,
-                 latent_cond: str = 'sst'):
+                 latent_cond: str = 'sst', fill_land_sst: bool = True,
+                 fill_vars: tuple = ('skin_temperature',),
+                 sst_mode: str = 'predicted', init_dates: list | None = None):
         super().__init__(params, world_rank)
+        # Feed SST over land back as the mask_fill (270 K) value, matching rollout fine-tuning.
+        self.fill_land_sst = bool(fill_land_sst)
+        # Decimal-year conditioning of the decoder (needs a checkpoint trained with --time_cond_dim).
+        self.use_time_cond = int(getattr(params, 'time_cond_dim', 0) or 0) > 0
+        self._start_t = None
+        # Which variables get the 270 K fill in the fed-back state / IC (default: skin temperature only).
+        self.fill_vars = tuple(fill_vars)
+        # 'persistent': SST is held at its initial-condition value for every lead (both fed back
+        # and saved), so the atmosphere/land see persistent SST and the model's own SST
+        # prediction is discarded. 'predicted' (default): SST is forecast like any other field.
+        if sst_mode not in ('predicted', 'persistent'):
+            raise ValueError(f"sst_mode must be 'predicted' or 'persistent', got {sst_mode!r}")
+        self.sst_mode = sst_mode
+        # Explicit init dates (YYYY-MM-DD, 00 UTC); replaces the config's sel_dates list.
+        self.init_dates = list(init_dates) if init_dates else None
 
         self.num_members = int(num_members)
         self.blend = float(blend)
@@ -178,7 +200,14 @@ class PostprocessInference(Trainer):
             state = ckpt['model_state']
             if any(k.startswith('module.') for k in state):
                 state = OrderedDict((k[7:], v) for k, v in state.items())
-            module.load_state_dict(state, strict=True)
+            if module is self.diff_model.model_det and self.use_time_cond:
+                # det checkpoint predates the time-conditioning layers; they come from --base_ckpt below
+                res = module.load_state_dict(state, strict=False)
+                bad = [k for k in res.missing_keys if not _is_new_time_key(k)]
+                if bad or res.unexpected_keys:
+                    raise RuntimeError(f"det checkpoint mismatch: {bad[:5]} {list(res.unexpected_keys)[:5]}")
+            else:
+                module.load_state_dict(state, strict=True)
 
         _load(self.params.checkpoint_path_vae_c1, self.diff_model.encoder)
         _load(self.params.checkpoint_path_det, self.diff_model.model_det)
@@ -191,7 +220,12 @@ class PostprocessInference(Trainer):
             state = ckpt['model_state']
             if any(k.startswith('module.') for k in state):
                 state = OrderedDict((k[7:], v) for k, v in state.items())
-            self.diff_model.load_state_dict(state, strict=False)
+            res = self.diff_model.load_state_dict(state, strict=False)
+            if self.use_time_cond:
+                miss = [k for k in res.missing_keys if _is_new_time_key(k)]
+                if miss:
+                    raise RuntimeError(f"time_cond_dim={self.params.time_cond_dim} but base ckpt lacks "
+                                       f"{len(miss)} time-conditioning tensors, e.g. {miss[:3]}")
             if world_rank == 0:
                 logging.info(f"Base model loaded from {base_ckpt} "
                              f"(epoch={ckpt.get('epoch')}, iters={ckpt.get('iters')})")
@@ -367,6 +401,10 @@ class PostprocessInference(Trainer):
         --years or --max_dates.
         """
         ds = self.valid_dataset
+        if self.init_dates:
+            import pandas as pd
+            # ds[i] maps to dates_all[i] when sel_dates is on, so swapping the list is enough
+            ds.dates_all = [pd.Timestamp(d) for d in self.init_dates]
         n = len(ds)
         idxs = list(range(n))
 
@@ -407,9 +445,67 @@ class PostprocessInference(Trainer):
     # Base model step
     # ------------------------------------------------------------------
 
+    def _persist_sst(self, sfc, ref):
+        """sst_mode='persistent': overwrite the SST channel of `sfc` with the initial condition's.
+
+        sfc, ref: [B, C_sfc, H, W] standardised surface fields (ref = in_sfc0).
+        """
+        if self.sst_mode != 'persistent':
+            return sfc
+        k = list(self.valid_dataset.surface_variables).index('sea_surface_temperature')
+        sfc = sfc.clone()
+        sfc[:, k] = ref[:, k].to(sfc.device, sfc.dtype)
+        return sfc
+
+    def _fill_land_sst(self, sfc):
+        """Next-step input: SST over land and skin_temperature over ocean set to the 270 K mask fill.
+
+        sfc: [B, C_sfc, H, W] standardised surface state. Only the state fed back is changed;
+        the saved prediction keeps the raw model output. No-op if disabled or neither is present.
+        """
+        if not self.fill_land_sst:
+            return sfc
+        if not hasattr(self, '_fill_specs'):
+            self._fill_specs = []
+            surf_vars = list(self.valid_dataset.surface_variables)
+            cb_names = list(getattr(self.params, 'constant_boundary_variables', []))
+            lsm = self.constant_boundary_data[0, cb_names.index('land_sea_mask')
+                                              if 'land_sea_mask' in cb_names else 0]
+            # standardised land_sea_mask: land fraction, ocean = lower half
+            ocean = (lsm < 0.5 * (lsm.min() + lsm.max())).to(self.device)   # [H, W]
+            for var, valid in (('sea_surface_temperature', ocean), ('skin_temperature', ~ocean)):
+                if var not in surf_vars or var not in self.fill_vars:
+                    continue
+                k = surf_vars.index(var)
+                fill_K = float(self.params.mask_fill[var])
+                mean = float(self.valid_dataset.surface_mean.reshape(-1)[k])
+                std = float(self.valid_dataset.surface_std.reshape(-1)[k])
+                self._fill_specs.append((k, valid, (fill_K - mean) / std))
+                logging.info(f"rank {world_rank}: {var} fed back as {fill_K:.0f} K over "
+                             f"{'land' if var.startswith('sea') else 'ocean'} "
+                             f"({int((~valid).sum())} pixels)")
+        if not self._fill_specs:
+            return sfc
+        sfc = sfc.clone()
+        for k, valid, fill in self._fill_specs:
+            sfc[:, k] = torch.where(valid.unsqueeze(0), sfc[:, k], torch.full_like(sfc[:, k], fill))
+        return sfc
+
     @torch.no_grad()
-    def _base_step(self, s_cur, ua_cur, cb, vbc_step):
+    def _base_step(self, s_cur, ua_cur, cb, vbc_step, step=0):
         """One base-model step in normalised space -> (sfc, ua, diag)."""
+        det = self.diff_model.model_det
+        if self.use_time_cond:
+            # valid time of the state being predicted = start + (step+1) days (as in training)
+            t_valid = decimal_year(self._start_t, (step + 1) * self.params.timedelta_hours // 24)
+            det.set_time(det.normalise_decimal_year(t_valid).to(self.device))
+        try:
+            return self._base_step_inner(s_cur, ua_cur, cb, vbc_step)
+        finally:
+            det.clear_time()
+
+    @torch.no_grad()
+    def _base_step_inner(self, s_cur, ua_cur, cb, vbc_step):
         return self.diff_model.prediction(
             surface_in=s_cur,
             constant_boundary=cb,
@@ -433,12 +529,13 @@ class PostprocessInference(Trainer):
         whole member loop.
         """
         traj = []
-        s_cur, ua_cur = in_sfc0, in_ua0
+        s_cur, ua_cur = self._fill_land_sst(in_sfc0), in_ua0   # IC masked too: 2019+ files have real skin T over ocean
         for step in range(steps):
-            p_sfc, p_ua, p_diag = self._base_step(s_cur, ua_cur, cb, vbc[:, step])
+            p_sfc, p_ua, p_diag = self._base_step(s_cur, ua_cur, cb, vbc[:, step], step)
+            p_sfc = self._persist_sst(p_sfc, in_sfc0)
             traj.append((p_sfc.cpu(), p_ua.cpu(),
                          p_diag.cpu() if p_diag is not None else None))
-            s_cur, ua_cur = p_sfc, p_ua
+            s_cur, ua_cur = self._fill_land_sst(p_sfc), p_ua
         logging.info(f"rank {world_rank}: shared base trajectory computed "
                      f"({steps} steps)")
         return traj
@@ -501,6 +598,7 @@ class PostprocessInference(Trainer):
                 for i in range(times.shape[0])
             ]
 
+            self._start_t = times[:, :4].float()   # [year, month, day, hour] of each start
             B = in_sfc0.shape[0]
             cb = self.constant_boundary_data[:B]
             base_traj = None  # filled lazily when self.share_base
@@ -541,7 +639,7 @@ class PostprocessInference(Trainer):
                 out_ua[:, 0] = self.valid_dataset.upper_air_inv_transform(
                     in_ua0.cpu()).numpy()
 
-                s_cur, ua_cur = in_sfc0, in_ua0
+                s_cur, ua_cur = self._fill_land_sst(in_sfc0), in_ua0   # IC masked too: 2019+ files have real skin T over ocean
 
                 for step in range(steps):
                     nvtx_push("lead_step")
@@ -557,11 +655,13 @@ class PostprocessInference(Trainer):
                     else:
                         with nvtx_range("base_step"):
                             p_sfc, p_ua, p_diag = self._base_step(
-                                s_cur, ua_cur, cb, vbc[:, step])
+                                s_cur, ua_cur, cb, vbc[:, step], step)
 
+                    p_sfc = self._persist_sst(p_sfc, in_sfc0)
                     # Correct in normalised space, before inv_transform.
                     c_sfc, c_ua, c_diag = self._apply_correction(
                         p_sfc, p_ua, p_diag, step)
+                    c_sfc = self._persist_sst(c_sfc, in_sfc0)
 
                     # Saved output is the corrected field; the trajectory
                     # continues from whichever `--feedback` selects.
@@ -580,9 +680,9 @@ class PostprocessInference(Trainer):
                     nvtx_pop()
 
                     if self.feedback == 'corrected':
-                        s_cur, ua_cur = c_sfc, c_ua
+                        s_cur, ua_cur = self._fill_land_sst(c_sfc), c_ua
                     else:
-                        s_cur, ua_cur = p_sfc, p_ua
+                        s_cur, ua_cur = self._fill_land_sst(p_sfc), p_ua
                     nvtx_pop()  # lead_step
 
                 with nvtx_range("save_prediction"):
@@ -734,6 +834,23 @@ if __name__ == '__main__':
     parser.add_argument('--feedback', default='base', choices=('base', 'corrected'),
                         help="Which field continues the rollout. 'base' (default) "
                              "keeps the SI as a pure diagnostic postprocess.")
+    parser.add_argument('--fill_land_sst', default='on', choices=('on', 'off'),
+                        help="'on' (default) feeds SST over land and skin temperature over ocean "
+                             "back as the 270 K mask fill for the next step (as in rollout fine-tuning); 'off' feeds the "
+                             "raw model output back (old behaviour). Saved fields are unaffected.")
+    parser.add_argument('--fill_vars', default=['skin_temperature'], nargs='+',
+                        choices=('skin_temperature', 'sea_surface_temperature'),
+                        help="Variables that get the 270 K fill (skin_temperature over ocean, "
+                             "sea_surface_temperature over land) when --fill_land_sst is on. "
+                             "Default: skin_temperature only.")
+    parser.add_argument('--sst_mode', default='predicted', choices=('predicted', 'persistent'),
+                        help="'persistent' holds SST at the initial condition for all leads (fed "
+                             "back and saved); 'predicted' (default) forecasts it.")
+    parser.add_argument('--init_dates', default=None, nargs='+',
+                        help='Explicit init dates (YYYY-MM-DD, 00 UTC) instead of the config sel_dates.')
+    parser.add_argument('--time_cond_dim', default=0, type=int,
+                        help='Decimal-year decoder conditioning width; must equal the value the '
+                             '--base_ckpt was trained with (0 = off, original model).')
     parser.add_argument('--no_correction', action='store_true',
                         help='Run base-model inference only — the control run to '
                              'compare corrected output against.')
@@ -779,6 +896,7 @@ if __name__ == '__main__':
         params['num_ensemble_members'] = 1
     params['log_to_wandb'] = False
 
+    params['time_cond_dim'] = args.time_cond_dim
     if args.base_ckpt:
         if not os.path.isfile(args.base_ckpt):
             raise FileNotFoundError(f"--base_ckpt not found: {args.base_ckpt}")
@@ -832,6 +950,10 @@ if __name__ == '__main__':
         base_latent=args.base_latent,
         mc_dropout=(None if args.mc_dropout is None else args.mc_dropout == 'on'),
         latent_cond=args.latent_cond,
+        fill_land_sst=(args.fill_land_sst == 'on'),
+        fill_vars=tuple(args.fill_vars),
+        sst_mode=args.sst_mode,
+        init_dates=args.init_dates,
     )
     runner.predict()
     logging.info('Postprocess-SI inference DONE — rank %d' % world_rank)
