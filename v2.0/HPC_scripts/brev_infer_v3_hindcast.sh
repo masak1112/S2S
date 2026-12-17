@@ -20,8 +20,9 @@
 #   TREND=/data/bing/S2S/v2.0/HPC_scripts/results/S2S/trend_shift/era5_trend_1979-2018.nc
 # DATE_SLICE=a:b runs only dates a..b-1 (0-based) of the sorted list, with --seed_offset=a so each (date, member)
 #   gets the same seed as in a run over the whole list. Use it to split one run over several jobs / GPU sets.
-# Saved: 2m_temperature, sea_surface_temperature, geopotential and u_component_of_wind at 10, 50 and 500 hPa.
-#   The level list is shared by the upper-air variables, so Z10, Z50 and u500 are written as well.
+# Saved: every variable at every level. To save a subset, pass --save_vars / --save_levels as extra args, e.g.
+#   --save_vars 2m_temperature sea_surface_temperature geopotential u_component_of_wind --save_levels 10 50 500
+#   (the level list is shared by the upper-air variables, so that also writes Z10, Z50 and u500).
 # NUM_MEMBERS are split over the GPUs (rank r runs members r, r+ngpu, ...). Existing member files are
 # skipped, so relaunching resumes, and raising NUM_MEMBERS later adds only the new members.
 # Output: results/S2S/<run_name>/predictions/*_<YYYYMMDD00>_ens_<m>.nc
@@ -70,7 +71,5 @@ python -m torch.distributed.run --master_port=${PORT:-29810} --nproc_per_node=$n
     --inference_steps=45 \
     --years $YEAR \
     --init_dates $dates \
-    --save_vars 2m_temperature sea_surface_temperature geopotential u_component_of_wind \
-    --save_levels 10 50 500 \
     "${@:2}" \
     2>&1 | tee logs/${run}${DATE_SLICE:+_d${DATE_SLICE/:/-}}_$(date +%Y%m%d_%H%M).log
