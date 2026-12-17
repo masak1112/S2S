@@ -7,6 +7,7 @@ Date: February 18, 2026
 """
 
 from pathlib import Path
+import csv
 import logging
 import time
 import torch
@@ -58,8 +59,10 @@ class DiffusionTrainer(Trainer):
             and dist.get_world_size() > 1
         self.cond_diag_freq = int(getattr(self.params, 'cond_diag_freq', 0))
         init_ckpt = getattr(self.params, 'checkpoint_path_diff_init', None)
+        self.resumed = False
         if self.params.checkpoint_path_diff and os.path.isfile(self.params.checkpoint_path_diff):
             self.restore_diff_checkpoint(self.params.checkpoint_path_diff)
+            self.resumed = True
             self.setup_scheduler(restart=False)
         elif init_ckpt and os.path.isfile(init_ckpt):
             self._warm_start_from(init_ckpt)
@@ -80,8 +83,58 @@ class DiffusionTrainer(Trainer):
         self.prof = ProfileWindow("train_diffusion", self.world_rank)
         # Run validation_diffusion() every N iterations (0 = never, as before).
         self.val_every = int(getattr(self.params, 'val_every', 0))
-        
+        # Stop after this many iterations in total (0 = no cap: epochs only, as before).
+        self.max_iters = int(getattr(self.params, 'max_iters', 0) or 0)
+        self.val_at_start = bool(getattr(self.params, 'val_at_start', False))
+        self.plot_every = int(getattr(self.params, 'plot_every', 0) or 0)
+        self._stop = False
+        # Loss history in the run directory (rank 0): one row per iteration, one per validation.
+        # On resume, rows past the restored iteration (written after its checkpoint) are dropped,
+        # so the files always describe the weights in last_ckpt.tar and what led to them.
+        exp_dir = self.params.experiment_dir
+        self.train_csv = os.path.join(exp_dir, 'train_loss.csv')
+        self.valid_csv = os.path.join(exp_dir, 'valid_loss.csv')
+        if self.world_rank == 0:
+            if self.resumed:
+                for p in (self.train_csv, self.valid_csv):
+                    self._truncate_csv(p, self.iters)
+            else:
+                for p in (self.train_csv, self.valid_csv):
+                    if os.path.isfile(p):
+                        os.replace(p, p + '.prev')
+        self._t_iter = time.time()
+
  
+    @staticmethod
+    def _append_csv(path, header, row):
+        new = not os.path.isfile(path)
+        with open(path, 'a', newline='') as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(header)
+            w.writerow(row)
+
+    @staticmethod
+    def _truncate_csv(path, max_iter):
+        if not os.path.isfile(path):
+            return
+        with open(path, newline='') as f:
+            rows = list(csv.reader(f))
+        if not rows:
+            return
+        keep = [rows[0]] + [r for r in rows[1:] if r and float(r[0]) <= max_iter]
+        if len(keep) != len(rows):
+            with open(path, 'w', newline='') as f:
+                csv.writer(f).writerows(keep)
+            logging.info(f"{path}: dropped {len(rows) - len(keep)} rows past iteration {max_iter}")
+
+    def _plot_loss(self):
+        try:
+            from utils.plot_loss_curve import plot_loss_curve
+            plot_loss_curve(self.params.experiment_dir)
+        except Exception as e:  # a plotting failure must never stop training
+            logging.warning(f"loss plot failed: {e}")
+
     def _build_optimizer(self):
         """Adam over the SI model. If cond_branch_weight_decay or
         cond_branch_lr_mult is set, the conditioning branch (cross-attention
@@ -302,7 +355,24 @@ class DiffusionTrainer(Trainer):
                         self.scheduler.step()
 
                     current_lr = self.optimizer.param_groups[0]["lr"]
-                    diagnostic_logs = {"loss": loss, "lr": current_lr}
+                    # Mean over ranks: each rank trains on its own shard of the batch, so rank 0's
+                    # loss alone covers only part of it.
+                    loss_avg = loss.detach().float().clone()
+                    if dist.is_initialized() and dist.get_world_size() > 1:
+                        dist.all_reduce(loss_avg)
+                        loss_avg /= dist.get_world_size()
+                    loss_avg = loss_avg.item()
+                    diagnostic_logs = {"loss": loss_avg, "lr": current_lr}
+                    if self.world_rank == 0:
+                        now = time.time()
+                        self._append_csv(self.train_csv,
+                                         ['iter', 'epoch', 'loss', 'lr', 'grad_scale', 'overflow', 'sec_per_iter', 'unix_time'],
+                                         [self.iters, self.epoch, f"{loss_avg:.6g}", f"{current_lr:.6g}",
+                                          f"{scale_after:.6g}", int(scale_after < scale_before),
+                                          f"{now - self._t_iter:.3f}", f"{now:.1f}"])
+                        self._t_iter = now
+                        if self.plot_every > 0 and self.iters % self.plot_every == 0:
+                            self._plot_loss()
 
 
                     if self.world_rank == 0 and self.cond_diag_freq > 0 and self.iters % self.cond_diag_freq == 0:
@@ -328,13 +398,26 @@ class DiffusionTrainer(Trainer):
                         with nvtx_range("validation"):
                             self.validation_diffusion()
 
+                    if self.max_iters and self.iters >= self.max_iters:
+                        self._stop = True
+                        break
+            if self._stop:
+                break
+
         # pbar.close()
         # pbar.updac te(1)
         logs ={"train_loss": loss, "epoch": self.epoch}
         return logs
         
     def train_diff(self, epochs = 50):
+        # Validation before any update: on a warm start this is the loss of the loaded SI
+        # with the current encoders (e.g. a new deterministic backbone).
+        if self.val_at_start and not self.resumed:
+            self.validation_diffusion()
         for epoch in range(epochs):
+            if self.max_iters and self.iters >= self.max_iters:
+                logging.info(f"iteration {self.iters} >= max_iters {self.max_iters}: nothing left to train")
+                break
             logs = self.training_one_epoch_diffusion()
             if self.wandb_enabled:
                 wandb.log(logs, step = self.epoch)  
@@ -350,7 +433,14 @@ class DiffusionTrainer(Trainer):
                 logging.info("Saved last checkpoint alias: %s", last_path)
                 if self.wandb_enabled:
                     wandb.save(last_path, base_path=temp_path)
-            
+                if self._stop:
+                    final_path = os.path.join(temp_path, f"diff_ckpt_{self.iters}.tar")
+                    self.save_checkpoint(final_path, self.diff_model)
+                    logging.info(f"Reached max_iters={self.max_iters}: saved {final_path}")
+                self._plot_loss()
+            if self._stop:
+                break
+
             # validation_interval = int(getattr(self.params, "validation_interval", 1))
             # if validation_interval > 0 and (self.epoch % validation_interval == 0):
             #     self.validation_diffusion()
@@ -391,7 +481,11 @@ class DiffusionTrainer(Trainer):
         loss_sum = torch.zeros(1, dtype=torch.float32, device=self.device)
         step_count = torch.zeros(1, dtype=torch.float32, device=self.device)
 
-        with torch.no_grad():
+        # The SI loss draws an interpolation time and noise per sample. Re-seed for validation
+        # (and restore the training RNG afterwards) so every validation uses the same draws on
+        # the same samples and the curve shows the model changing, not the draws.
+        with torch.no_grad(), torch.random.fork_rng(devices=[self.device]):
+            torch.manual_seed(12345 + self.world_rank)
             for i, data in tqdm.tqdm(
                 enumerate(timed_iter(self.valid_data_loader, "val_data_wait"), 0),
                 total=total_valid_batches,
@@ -439,6 +533,9 @@ class DiffusionTrainer(Trainer):
                 int(step_count.item()),
                 valid_time,
             )
+            self._append_csv(self.valid_csv, ['iter', 'epoch', 'valid_loss', 'n_batches', 'valid_time_sec'],
+                             [self.iters, self.epoch, f"{valid_loss:.6g}", int(step_count.item()),
+                              f"{valid_time:.1f}"])
             if self.wandb_enabled:
                 # step=iters: validation now runs inside the epoch, and wandb
                 # drops entries whose step is below the last logged one.
@@ -486,6 +583,14 @@ if __name__ == "__main__":
     parser.add_argument("--fresh_start", default=False, action="store_true", help="Start training from scratch, ignoring existing checkpoints")
     parser.add_argument("--val_every", default=0, type=int,
                         help="Run validation_diffusion() every N iterations (0 = never)")
+    parser.add_argument("--val_at_start", default=False, action="store_true",
+                        help="Validate once before the first update (skipped when resuming)")
+    parser.add_argument("--valid_max_batches", default=None, type=int,
+                        help="Batches per rank per validation (default: config valid_max_batches, else 30)")
+    parser.add_argument("--max_iters", default=0, type=int,
+                        help="Stop once the iteration counter reaches this (0 = no cap; counts resumed iterations)")
+    parser.add_argument("--plot_every", default=500, type=int,
+                        help="Redraw <run dir>/loss_curve.png every N iterations (0 = only at the end)")
     ####### for UCAR
     parser.add_argument("--local-rank", type=int)
     parser.add_argument("--year", default=1979, type=int, help="if enbale_nvme is true, then use the year data")
@@ -502,6 +607,11 @@ if __name__ == "__main__":
     params['epsilon_factor'] = args.epsilon_factor
     params['run_iter'] = args.run_iter
     params['val_every'] = args.val_every
+    params['val_at_start'] = args.val_at_start
+    params['max_iters'] = args.max_iters
+    params['plot_every'] = args.plot_every
+    if args.valid_max_batches is not None:
+        params['valid_max_batches'] = args.valid_max_batches
 
     if hasattr(params, 'diagnostic_variables'):
         if len(params.diagnostic_variables) > 0:
@@ -571,6 +681,11 @@ if __name__ == "__main__":
             os.makedirs(os.path.join(expDir, 'training_checkpoints/'))
 
     params['experiment_dir'] = os.path.abspath(expDir)
+    # checkpoint_path_diff: 'auto' keeps the SI checkpoints in this run's own directory
+    # (<exp_dir>/<config>/<run_num>/training_checkpoints/last_ckpt.tar), so a new --run_num is a
+    # new run and relaunching the same one resumes it.
+    if str(getattr(params, 'checkpoint_path_diff', '')) == 'auto':
+        params['checkpoint_path_diff'] = os.path.join(params['experiment_dir'], 'training_checkpoints', 'last_ckpt.tar')
     ckpt_path = 'training_checkpoints/ckpt.tar'
     best_ckpt_path = 'training_checkpoints/best_ckpt.tar'
     params['checkpoint_path'] = os.path.join(expDir, ckpt_path)

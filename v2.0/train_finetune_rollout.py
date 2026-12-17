@@ -14,9 +14,11 @@ Usage:
 """
 
 import argparse
+import csv
 import logging
 import math
 import os
+import time
 from collections import OrderedDict
 
 import numpy as np
@@ -132,6 +134,90 @@ class RolloutFinetuner(Trainer):
                         'train/crps_diagnostic', 'train/rmse_diagnostic', 'train/rollout_steps', 'train/sst_crps', 'train/sst_bias_abs', 'train/sst_bias_abs_K', 'lr'):
                 wandb.define_metric(key, step_metric='iters')
 
+        # Optional validation-size overrides (read by validate_crps_ssr; defaults 4 ICs x 4 members).
+        for key in ('val_num_ic', 'val_num_ens'):
+            if getattr(params, key, None):
+                setattr(self, key, int(params[key]))
+        if getattr(params, 'val_lead_days', None):
+            self.val_lead_days = [int(d) for d in params['val_lead_days']]
+        # Checkpoint every save_every iterations (was hard-coded to 50).
+        self.save_every = int(getattr(params, 'save_every', 50) or 50)
+        # Local logs (rank 0): train_loss.csv every iteration, valid_metrics.csv at each validation,
+        # loss_curve.png (utils/plot_crps_finetune.py) every plot_every iterations and after validation.
+        self.plot_every = int(getattr(params, 'plot_every', 0) or 0)
+        self.train_csv = os.path.join(params.experiment_dir, 'train_loss.csv')
+        self.valid_csv = os.path.join(params.experiment_dir, 'valid_metrics.csv')
+        self._t_iter = time.time()
+
+    TRAIN_CSV_HEADER = ['iter', 'epoch', 'rollout_steps', 'loss', 'crps_surface', 'crps_upper_air',
+                        'crps_precip', 'precip_rmse', 'sst_crps', 'sst_bias_abs_K', 'lr', 'grad_scale',
+                        'sec_per_iter', 'unix_time']
+    VALID_CSV_HEADER = ['iter', 'var', 'lead_day', 'crps', 'skill', 'spread', 'ssr', 'n_ic', 'n_ens',
+                        'sst_bias_K']
+
+    def init_local_logs(self):
+        """Rank 0: on a resume keep the CSV rows up to the resumed iteration; on a fresh start move
+        any old CSVs aside (*.prev). Call after the checkpoint (if any) has set self.iters."""
+        if world_rank != 0:
+            return
+        for p in (self.train_csv, self.valid_csv):
+            if not os.path.exists(p):
+                continue
+            if self.iters > 0:
+                with open(p) as f:
+                    rows = list(csv.reader(f))
+                keep = [rows[0]] + [r for r in rows[1:] if r and int(r[0]) <= self.iters]
+                with open(p, 'w', newline='') as f:
+                    csv.writer(f).writerows(keep)
+            else:
+                os.replace(p, p + '.prev')
+
+    @staticmethod
+    def _append_csv(path, header, rows):
+        new = not os.path.exists(path)
+        with open(path, 'a', newline='') as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(header)
+            w.writerows(rows)
+
+    def _plot_loss(self):
+        if world_rank != 0:
+            return
+        try:
+            from utils.plot_crps_finetune import plot_crps_finetune
+            plot_crps_finetune(self.params.experiment_dir)
+        except Exception as e:   # plotting must never stop training
+            logging.warning(f"loss plot failed: {e!r}")
+
+    def _validate_fixed_noise(self):
+        """validate_crps_ssr with the same SI / dropout noise every time (seeded, RNG state restored),
+        so successive validations differ only through the weights."""
+        with torch.random.fork_rng(devices=[self.device]):
+            torch.manual_seed(12345 + world_rank)
+            return self.validate_crps_ssr()
+
+    def _log_validation(self, results):
+        if world_rank != 0 or not results:
+            return
+        sst = results.get('sst_bias', {})
+        rows = []
+        for label, by_lead in results.items():
+            if label == 'sst_bias':
+                continue
+            for lead_day, recs in by_lead.items():
+                if not recs:
+                    continue
+                rows.append([self.iters, label, lead_day,
+                             f"{np.mean([r['crps'] for r in recs]):.6g}",
+                             f"{np.mean([r['skill'] for r in recs]):.6g}",
+                             f"{np.mean([r['spread'] for r in recs]):.6g}",
+                             f"{np.mean([r['ssr'] for r in recs]):.6g}", len(recs),
+                             int(getattr(self, 'val_num_ens', 4)), ''])
+        for lead_day, b in sst.items():
+            rows.append([self.iters, 'sst', lead_day, '', '', '', '', '', '', f"{b:.6g}"])
+        self._append_csv(self.valid_csv, self.VALID_CSV_HEADER, rows)
+
     # ------------------------------------------------------------------
     # Current rollout horizon
     # ------------------------------------------------------------------
@@ -140,6 +226,14 @@ class RolloutFinetuner(Trainer):
     def current_rollout_steps(self):
         """Steps increase by 1 every rollout_step_interval iterations, capped at max.
         iters_offset shifts the schedule so training begins at initial_rollout_steps."""
+        n1 = int(getattr(self, 'one_step_iters', 0) or 0)
+        if n1 > 0:
+            # Phase 1: iterations 1..n1 train the 1-step decoder. Phase 2: 2 steps for the next
+            # rollout_step_interval iterations, then +1 every rollout_step_interval up to max.
+            if self.iters <= n1:
+                return 1
+            steps = 2 + (self.iters - n1 - 1) // self.rollout_step_interval
+            return min(steps, self.max_rollout_steps)
         steps = 1 + (self.iters + self.iters_offset) // self.rollout_step_interval
         return min(steps, self.max_rollout_steps)
 
@@ -522,7 +616,9 @@ class RolloutFinetuner(Trainer):
 
                 crps_sfc = crps_sfc_fn(pred_sfc, tgt_sfc_rep)
                 crps_ua  = crps_loss_fn(pred_ua,  tgt_ua_rep)
-                step_loss = 0.2 * (crps_sfc + crps_ua)
+                # loss weights: --w_surface / --w_upper_air / --w_precip (defaults 0.2 / 0.2 / 0.8 as before)
+                step_loss = (float(getattr(self.params, 'w_surface', 0.2)) * crps_sfc
+                             + float(getattr(self.params, 'w_upper_air', 0.2)) * crps_ua)
                 sst_loss, crps_sst, sst_bias_abs = self._sst_extra_loss(
                     pred_sfc, tgt_sfc_rep, latitudes, num_samples)
                 step_loss = step_loss + sst_loss
@@ -542,7 +638,7 @@ class RolloutFinetuner(Trainer):
                     crps_diag = crps_loss_fn(pred_diag[:, precip_idxs], tgt_diag_rep[:, precip_idxs])
                     
                     #step_loss = crps_diag
-                    step_loss = step_loss + 0.8 * crps_diag
+                    step_loss = step_loss + float(getattr(self.params, 'w_precip', 0.8)) * crps_diag
 
 
                     if precip_idxs:
@@ -677,11 +773,25 @@ class RolloutFinetuner(Trainer):
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 if dist.is_initialized() and dist.get_world_size() > 1:
-                    logged = torch.tensor([loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse],
+                    logged = torch.tensor([loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse,
+                                           self._sst_stats['crps_sst'], self._sst_stats['bias_abs']],
                                           device=self.device)
                     dist.all_reduce(logged)
-                    loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse = (
+                    (loss_val, crps_sfc, crps_ua, crps_diag, precip_rmse,
+                     self._sst_stats['crps_sst'], self._sst_stats['bias_abs']) = (
                         logged / dist.get_world_size()).tolist()
+                if world_rank == 0:
+                    now = time.time()
+                    self._append_csv(self.train_csv, self.TRAIN_CSV_HEADER, [[
+                        self.iters, self.epoch, num_rollout, f"{loss_val:.6g}", f"{crps_sfc:.6g}",
+                        f"{crps_ua:.6g}", f"{crps_diag:.6g}", f"{precip_rmse:.6g}",
+                        f"{self._sst_stats['crps_sst']:.6g}",
+                        f"{self._sst_stats['bias_abs'] * self._sst_std_K():.6g}",
+                        self.optimizer.param_groups[0]['lr'], self.scaler.get_scale(),
+                        f"{now - self._t_iter:.2f}", f"{now:.1f}"]])
+                    self._t_iter = now
+                    if self.plot_every and self.iters % self.plot_every == 0:
+                        self._plot_loss()
                 if i % 100 == 0 or self.params.mode == 'test':
                     logging.info(
                         f"[rollout-finetune] epoch={self.epoch} iter={self.iters} "
@@ -704,13 +814,18 @@ class RolloutFinetuner(Trainer):
                         'lr': self.optimizer.param_groups[0]['lr'],
                     }, step=self.iters)
 
-                if self.iters % 50 == 0:
+                if self.iters % self.save_every == 0 or self._reached_max_iters():
                     with nvtx_range("checkpoint_save"):
                         self._save(f"rollout_ckpt_{self.iters}.tar")
 
                 if self.val_every > 0 and self.iters % self.val_every == 0:
                     with nvtx_range("validate_crps_ssr"):
-                        self.validate_crps_ssr()
+                        t_val = time.time()
+                        results = self._validate_fixed_noise()
+                        logging.info(f"validation took {time.time() - t_val:.0f} s")
+                    self._log_validation(results)
+                    self._plot_loss()
+                    self._t_iter = time.time()   # keep validation time out of sec_per_iter
 
         return {'train_crps_loss': loss_val, 'epoch': self.epoch}
 
@@ -781,11 +896,19 @@ class RolloutFinetuner(Trainer):
 
     def run(self, epochs=10):
         self._broadcast_model_from_rank0()
+        if getattr(self.params, 'val_at_start', False) and self.iters == 0 and self.val_every > 0:
+            # baseline: the starting weights, scored like every later validation
+            t_val = time.time()
+            results = self._validate_fixed_noise()
+            logging.info(f"validation (start) took {time.time() - t_val:.0f} s")
+            self._log_validation(results)
+            self._t_iter = time.time()
         while self.epoch < epochs and not self._reached_max_iters():
             logs = self.train_one_epoch_rollout()
             if self.wandb_enabled and world_rank == 0:
                 wandb.log(logs, step=self.epoch)
             self._save('rollout_last.tar')
+        self._plot_loss()
 
 
 if __name__ == '__main__':
@@ -812,12 +935,36 @@ if __name__ == '__main__':
                         help='start from this checkpoint\'s MODEL weights only (no optimizer/epoch/iters; new '
                              'time-conditioning keys may be missing). Use instead of --finetune_ckpt when the '
                              'architecture gained parameters.')
+    parser.add_argument('--init_decoder_ckpt',    default=None, type=str,
+                        help='take ONLY the decoder (model_det upsample / layer4 / patchrecovery2d / '
+                             'patchrecovery3d / time_embed) from this checkpoint; encoders and SI UNet stay as '
+                             'loaded from the config (checkpoint_path_det / checkpoint_path_diff). Fresh '
+                             'optimizer, iters 0.')
     parser.add_argument('--finetune_ckpt',        default=None, type=str,
                         help='Path to a rollout checkpoint to resume from')
+    parser.add_argument('--one_step_iters',       default=0, type=int,
+                        help='>0: train 1-step CRPS for this many iterations, then 2 rollout steps, '
+                             '+1 every rollout_step_interval (initial_rollout_steps is then ignored)')
+    parser.add_argument('--save_every',           default=50, type=int,
+                        help='save rollout_ckpt_<iter>.tar every N iterations')
+    parser.add_argument('--plot_every',           default=0, type=int,
+                        help='redraw loss_curve.png every N iterations (0 = only after validation)')
+    parser.add_argument('--val_at_start',         action='store_true',
+                        help='run validation once before the first iteration (fresh runs only)')
+    parser.add_argument('--val_lead_days',        default=None, type=int, nargs='+',
+                        help='validation lead days (default 1 5 10 20 42)')
+    parser.add_argument('--val_num_ic',           default=0, type=int, help='validation ICs per rank (default 4)')
+    parser.add_argument('--val_num_ens',          default=0, type=int, help='validation members (default 4)')
     parser.add_argument('--val_every',            default=0, type=int,
                         help='Run CRPS/SSR validation every N iterations (0 = never)')
     parser.add_argument('--sst_weight',           default=0.0, type=float,
                         help='Weight on an extra ocean-only CRPS term for SST (0 = off)')
+    parser.add_argument('--w_surface',            default=0.2, type=float,
+                        help='weight on the surface CRPS (masked SST / skin temperature) per rollout step')
+    parser.add_argument('--w_upper_air',          default=0.2, type=float,
+                        help='weight on the upper-air CRPS per rollout step')
+    parser.add_argument('--w_precip',             default=0.8, type=float,
+                        help='weight on the precipitation CRPS per rollout step')
     parser.add_argument('--sst_bias_weight',      default=0.0, type=float,
                         help='Weight on |ocean-mean SST bias of the ensemble mean| (0 = off)')
     parser.add_argument('--batch_size',           default=None, type=int,
@@ -878,6 +1025,18 @@ if __name__ == '__main__':
     params['time_cond_dim']         = args.time_cond_dim
     params['sst_weight']            = args.sst_weight
     params['sst_bias_weight']       = args.sst_bias_weight
+    params['w_surface']             = args.w_surface
+    params['w_upper_air']           = args.w_upper_air
+    params['w_precip']              = args.w_precip
+    params['save_every']            = args.save_every
+    params['plot_every']            = args.plot_every
+    params['val_at_start']          = args.val_at_start
+    if args.val_lead_days:
+        params['val_lead_days']     = args.val_lead_days
+    if args.val_num_ic:
+        params['val_num_ic']        = args.val_num_ic
+    if args.val_num_ens:
+        params['val_num_ens']       = args.val_num_ens
     params['log_to_wandb']         = (world_rank == 0) and params['log_to_wandb']
 
     if params['log_to_wandb']:
@@ -892,6 +1051,35 @@ if __name__ == '__main__':
         rollout_step_interval=args.rollout_step_interval,
         initial_rollout_steps=args.initial_rollout_steps,
     )
+    if args.one_step_iters:
+        trainer.one_step_iters = args.one_step_iters
+        logging.info(f"schedule: 1 rollout step for iterations 1..{args.one_step_iters}, then 2, "
+                     f"+1 every {args.rollout_step_interval} up to {args.max_rollout_steps}")
+    if args.init_decoder_ckpt:
+        assert not (args.finetune_ckpt or args.init_ckpt), \
+            "--init_decoder_ckpt starts a fresh run: not with --finetune_ckpt / --init_ckpt"
+        ckpt = torch.load(args.init_decoder_ckpt, map_location=f'cuda:{params.local_rank}', weights_only=False)
+        state = ckpt['model_state']
+        if any(k.startswith('module.') for k in state):
+            state = OrderedDict((k[7:], v) for k, v in state.items())
+        dec_prefixes = tuple(f'model_det.{m}.' for m in
+                             ('upsample', 'layer4', 'patchrecovery2d', 'patchrecovery3d', 'time_embed'))
+        own = trainer.diff_model.state_dict()
+        want = [k for k in own if k.startswith(dec_prefixes)]
+        missing = [k for k in want if k not in state]
+        bad_shape = [k for k in want if k in state and state[k].shape != own[k].shape]
+        extra = [k for k in state if k.startswith(dec_prefixes) and k not in own]
+        if missing or bad_shape or extra:
+            raise RuntimeError(f"--init_decoder_ckpt mismatch (check --time_cond_dim): missing={missing[:5]} "
+                               f"shape={bad_shape[:5]} unexpected={extra[:5]}")
+        with torch.no_grad():
+            for k in want:
+                own[k].copy_(state[k])
+        trainer.diff_model._encoder_param_checksums = trainer.diff_model._snapshot_encoder_params()
+        logging.info(f"Decoder ({len(want)} tensors: upsample/layer4/patchrecovery2d/3d/time_embed) from "
+                     f"{args.init_decoder_ckpt} (its iters={ckpt.get('iters')}); encoders from checkpoint_path_det, "
+                     f"SI UNet from checkpoint_path_diff; fresh optimizer, iters 0")
+        del ckpt, state
     if args.init_ckpt:
         assert not args.finetune_ckpt, "use either --init_ckpt or --finetune_ckpt"
         ckpt = torch.load(args.init_ckpt, map_location=f'cuda:{params.local_rank}', weights_only=False)
@@ -916,6 +1104,9 @@ if __name__ == '__main__':
         trainer.iters = ckpt.get('iters', 0)
         logging.info(f"Resumed from {args.finetune_ckpt} "
                      f"(epoch={trainer.epoch}, iters={trainer.iters}, lr={target_lr})")
+    logging.info(f"loss per rollout step = {args.w_surface}*CRPS_surface + {args.w_upper_air}*CRPS_upper_air + "
+                 f"{args.w_precip}*CRPS_precip + {args.sst_weight}*CRPS_SST(ocean) + {args.sst_bias_weight}*|SST bias|")
+    trainer.init_local_logs()
     trainer.max_iters = int(args.max_iters)
     if trainer.max_iters:
         logging.info(f"max_iters={trainer.max_iters} (currently at iteration {trainer.iters})")

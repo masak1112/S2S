@@ -302,3 +302,57 @@ S2S_SSTCOND: &S2S_SSTCOND
   # Trained checkpoints from the original run are in checkpoint_path_diff_init;
   # postprocess-SI/inference for THIS model must not load checkpoint_path_finetuned
   # (its UNet would overwrite the new one) — see the run script.
+
+# ── Latent SI fine-tune on the 1-step fine-tuned deterministic backbone (train_diffusion.py) ──
+# Launched by HPC_scripts/brev_finetune_si_det1step.sh with --config=S2S_SI_DET1STEP.
+#
+# The latent SI learns noise -> Pangu's latent x (and is conditioned on x), and x comes from
+# model_det's encoder. det1step_cos_s0_cont moved those weights by ~1% (median per tensor), so the
+# SI is fine-tuned on the new encoder. Only the keys below differ from S2S.
+S2S_SI_DET1STEP: &S2S_SI_DET1STEP
+  <<: *S2S
+  # New deterministic backbone: cos-weighted 1-step fine-tune, iteration 45732. Loaded strictly
+  # into diff_model.model_det and frozen.
+  checkpoint_path_det: "/data/bing/S2S_wt2/v2.0/HPC_scripts/results/S2S/det1step_cos_s0_cont/training_checkpoints/ckpt_045732.tar"
+  # Run directory = exp_dir/S2S_SI_DET1STEP/<run_num>; relaunching the same run_num resumes
+  # from its training_checkpoints/last_ckpt.tar.
+  checkpoint_path_diff: 'auto'
+  # First launch: UNet weights from the original latent SI (iters 20376), fresh Adam, iters 0.
+  checkpoint_path_diff_init: "/data/bing/checkpoints_UC-S2S_V2_time_embedding/fallback_not_loaded/latent_si_c1_full_state/last_ckpt.tar"
+  # Plain fine-tune of the same network: keep the conditioning branch as trained (the S2S_SSTCOND
+  # re-initialisation is a separate experiment).
+  reinit_cond_branch: False
+  # 2 GPUs train ONE model: gradients averaged across ranks. batch_size is the global batch and
+  # is split over the GPUs; StochasticInterpolant.training_step only supports ONE sample per GPU
+  # (its source draw and t-broadcasting assume B=1), so batch_size = number of GPUs. The original
+  # run also trained on 1 sample per GPU (4 GPUs, batch_size 4, but gradients not synced).
+  batch_size: 2
+  sync_grads: True
+  # The SI loss uses day-1 targets only; the validate=True loader otherwise reads all 45 days
+  # of targets per sample. Training samples do not depend on this.
+  forecast_lead_times: [1]
+  # Validation samples: with sel_dates the validate loader ignores val_year_* and walks the S2S
+  # init dates (Mon/Thu Jan-Apr, 2019 on) in order, split over the GPUs; 30 batches x 1 sample x
+  # 2 GPUs = the first 60 dates (2019-01-03 .. 2020-03-30, 00 UTC).
+  valid_max_batches: 30
+  num_data_workers: 4
+  # Local logging only (train_loss.csv, valid_loss.csv, loss_curve.png, out.log): no W&B.
+  log_to_wandb: !!bool False
+
+# ── CRPS decoder fine-tune on the new backbone + fine-tuned latent SI (train_finetune_rollout.py) ──
+# Launched by HPC_scripts/brev_finetune_crps_det1step.sh with --config=S2S_CRPS_DET1STEP.
+#
+# Encoders (model_det up to layer3) come from the new deterministic backbone and the SI UNet from the
+# SI fine-tuned on it; both are frozen. The decoder (upsample / layer4 / patchrecovery2d / 3d, plus the
+# time-conditioning FiLM + time_embed) starts from the time-conditioned CRPS decoder
+# checkpoints_UC-S2S_V2_time_embedding/loaded/3b_.../rollout_ckpt_200.tar, passed on the command line
+# with --init_decoder_ckpt (decoder tensors only). Only the keys below differ from S2S.
+S2S_CRPS_DET1STEP: &S2S_CRPS_DET1STEP
+  <<: *S2S
+  checkpoint_path_det: "/data/bing/S2S_wt2/v2.0/HPC_scripts/results/S2S/det1step_cos_s0_cont/training_checkpoints/ckpt_045732.tar"
+  # Latent SI fine-tuned on that backbone (run si_ft_det1step_cos_s0_it045732, iteration 8001, lowest
+  # validation loss 3.78992; flat from iteration 1000). Only its unet.* tensors are read.
+  checkpoint_path_diff: "/data/bing/S2S_wt2/v2.0/HPC_scripts/results/S2S_SI_DET1STEP/si_ft_det1step_cos_s0_it045732/training_checkpoints/diff_ckpt_8001.tar"
+  num_data_workers: 2
+  # Local logging only (train_loss.csv, valid_metrics.csv, loss_curve.png, rollout_finetune.log): no W&B.
+  log_to_wandb: !!bool False

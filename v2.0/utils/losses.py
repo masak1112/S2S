@@ -181,3 +181,43 @@ class Kl_divergence_gaussians(_Loss):
         )
 
         return kl.mean()    # Sum over latent dimension
+
+
+# ----------------------------------------------------------------------------------------------
+# Latitude weightings other than cos(lat), for testing a stronger loss constraint at high latitudes
+# ----------------------------------------------------------------------------------------------
+
+def polar_latitude_weights(latitudes, mode='cos', floor=0.5, boost=2.0, ramp=(50.0, 65.0)):
+    """Per-latitude loss weights, normalised to mean 1 over the latitude rows.
+
+    mode 'cos'    cos(lat): the area weighting of latitude_weighting_factor_torch (returned unchanged).
+    mode 'floor'  max(cos(lat), floor): rows poleward of acos(floor) all get the weight of that
+                  latitude, so the rows next to the pole are lifted most. floor=1 is uniform weights.
+    mode 'boost'  cos(lat) * (1 + boost * s), s a smoothstep in |lat| from ramp[0] to ramp[1] degrees:
+                  the whole cap is multiplied by (1 + boost) and keeps its cos(lat) shape.
+    """
+    base = torch.cos(3.1416 / 180. * latitudes)        # same constant as latitude_weighting_factor_torch
+    if mode == 'cos':
+        return latitude_weighting_factor_torch(latitudes)
+    if mode == 'floor':
+        w = torch.clamp(base, min=float(floor))
+    elif mode == 'boost':
+        s = torch.clamp((latitudes.abs() - ramp[0]) / (ramp[1] - ramp[0]), 0.0, 1.0)
+        w = base * (1.0 + float(boost) * s * s * (3.0 - 2.0 * s))
+    else:
+        raise ValueError(f"unknown latitude weight mode {mode!r}")
+    return latitudes.shape[0] * w / torch.sum(w)
+
+
+class Row_weighted_L1Loss(_Loss):
+    """L1 loss with given per-latitude-row weights [n_lat] (the second-to-last dimension).
+
+    With weights = latitude_weighting_factor_torch(lat) this equals Latitude_weighted_L1Loss(lat).
+    """
+    def __init__(self, row_weights) -> None:
+        super().__init__()
+        self.row_weights = row_weights
+
+    def forward(self, input: Tensor, target: Tensor) -> Tensor:
+        shape = [1] * (input.dim() - 2) + [-1, 1]
+        return torch.mean(self.row_weights.reshape(shape) * torch.abs(input - target))

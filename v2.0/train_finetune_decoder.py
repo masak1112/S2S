@@ -11,6 +11,7 @@ Usage:
 
 import argparse
 import logging
+import math
 import os
 from collections import OrderedDict
 from pathlib import Path
@@ -151,10 +152,13 @@ class DecoderFinetuner(Trainer):
         M = ensemble.shape[0]
         # Reshape lat weights to broadcast over (H, W)
         w = lat_weights.to(ensemble.device).view(-1, 1)  # [H, 1]
+        # Normaliser of a lat-weighted mean over (H, W). w.sum() alone sums over H only, which made
+        # every value W (= 360) times too large.
+        w_norm = w.sum() * ensemble.shape[-1]
 
         # Skill: mean over members of |member - target|
         skill = (ensemble - target.unsqueeze(0)).abs()  # [M, H, W]
-        skill = (skill * w).sum(dim=(-2, -1)) / w.sum()  # [M]
+        skill = (skill * w).sum(dim=(-2, -1)) / w_norm  # [M]
         skill = skill.mean()
 
         # Spread: (1/M^2) * sum_{i,j} |xi - xj|  (i != j term = 1/(M*(M-1)))
@@ -162,7 +166,7 @@ class DecoderFinetuner(Trainer):
         for i in range(M):
             for j in range(i + 1, M):
                 diff = (ensemble[i] - ensemble[j]).abs()
-                spread = spread + (diff * w).sum() / w.sum()
+                spread = spread + (diff * w).sum() / w_norm
         spread = spread * 2.0 / (M * (M - 1))
 
         crps = skill - 0.5 * spread
@@ -174,10 +178,11 @@ class DecoderFinetuner(Trainer):
 
         Reports CRPS and Spread-Skill Ratio (SSR = spread / RMSE) at lead
         times 1, 5, 10 days for 2m_temperature, total_precipitation_24hr,
-        and geopotential@500 hPa.  Only rank-0 logs results.
+        and geopotential@500 hPa, both against the ERA5 target (standardised space).
+        Only rank-0 logs results. Subclasses may set val_num_ic / val_num_ens.
         """
-        NUM_IC = 4
-        NUM_ENS = 4
+        NUM_IC = int(getattr(self, 'val_num_ic', 4))
+        NUM_ENS = int(getattr(self, 'val_num_ens', 4))
         # Subclasses can set self.val_lead_days (e.g. add 20 and 42); default stays 1/5/10.
         LEAD_DAYS = list(getattr(self, 'val_lead_days', [1, 5, 10]))
         timedelta_h = int(getattr(self.params, 'timedelta_hours', 24))
@@ -256,6 +261,11 @@ class DecoderFinetuner(Trainer):
                         'vbc': vbc[b:b+1],  # [1, max_lead+1, C_vbc, H, W]
                         'tgt_surf': tgt_surf[b:b+1],  # [1, steps, C_sfc, H, W] standardised truth
                         't0': _t[b:b+1],              # [1, 4] year, month, day, hour of the IC
+                        # truth for the scored upper-air / diagnostic fields only: [1, steps, H, W]
+                        'tgt_z500': (_tgt_ua[b:b+1, :, z500_ua_idx, z500_lev_idx].to(device, dtype=torch.float32)
+                                     if z500_ua_idx is not None and z500_lev_idx is not None else None),
+                        'tgt_precip': (_tgt_diag[b:b+1, :, precip_idx_diag].to(device, dtype=torch.float32)
+                                       if self.params.has_diagnostic and precip_idx_diag is not None else None),
                     })
                     if len(ic_list) >= NUM_IC:
                         break
@@ -343,20 +353,26 @@ class DecoderFinetuner(Trainer):
                         ua_idx, lev_idx = vidx
                         ens_field = ens_ua_t[:, s_idx, ua_idx, lev_idx]
 
-                    # Compute ensemble mean as reference for SSR
+                    # ERA5 truth at this lead (standardised, same space as the ensemble)
+                    if vtype == 'surface':
+                        truth = ic['tgt_surf'][0, s_idx, vidx]
+                    elif vtype == 'diagnostic':
+                        truth = ic['tgt_precip'][0, s_idx]
+                    else:
+                        truth = ic['tgt_z500'][0, s_idx]
+                    truth = truth.to(ens_field.dtype)
                     ens_mean = ens_field.mean(dim=0)  # [H, W]
                     w = lat_weights.to(device).view(-1, 1)
 
-                    # CRPS
-                    crps_val, skill_val, spread_val = self._crps_scores(ens_field, ens_mean, lat_weights)
+                    # CRPS against the truth (was against the ensemble mean, which scores spread only)
+                    crps_val, skill_val, spread_val = self._crps_scores(ens_field, truth, lat_weights)
 
-                    # RMSE of ensemble mean vs. each member (proxy for true error)
-                    se = ((ens_field - ens_mean.unsqueeze(0)) ** 2 * w).sum(dim=(-2, -1)) / w.sum()
-                    rmse_proxy = se.mean().sqrt()
-                    # SSR = spread / RMSE (using ensemble std as spread, RMSE proxy)
-                    ens_std = ens_field.std(dim=0)
-                    spread_std = (ens_std * w).sum() / w.sum()
-                    ssr = spread_std / (rmse_proxy + 1e-8)
+                    # SSR = sqrt((M+1)/M) * spread / RMSE: spread = sqrt(lat-weighted mean ensemble
+                    # variance), RMSE = lat-weighted RMSE of the ensemble mean vs the truth.
+                    M = ens_field.shape[0]
+                    var_mean = (ens_field.var(dim=0) * w).sum() / w.sum()
+                    mse = ((ens_mean - truth) ** 2 * w).sum() / w.sum()
+                    ssr = math.sqrt((M + 1) / M) * var_mean.sqrt() / (mse.sqrt() + 1e-8)
 
                     results[label][lead_day].append({
                         'crps': crps_val.item(),

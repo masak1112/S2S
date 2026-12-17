@@ -39,6 +39,17 @@ Compare three runs to isolate the contributions:
 encoding of the SST component that its UNet cross-attends to, so the latent
 perturbation is no longer informed by SST.
 
+Trend shift
+-----------
+``--trend_shift <file>`` runs the rollout in the model's training climate: the linear ERA5
+trend offset of the start year is removed from the initial condition, the model is rolled out
+on that state, and the offset of each valid time is added back to everything that is corrected
+and saved. The model then has no warming to forget, so the part of the bias that grows with the
+distance of the start year from the training window is removed at every lead; the model's own
+drift is untouched. The file comes from ``python -m utils.trend_shift`` (ERA5 only, no
+forecasts) and covers every output variable. The diagnostic fields (precipitation, OLR) are
+never fed back, so their offset is only added to the output.
+
 Usage:
     python inference_postprocess_si.py \
         --yaml_config config/exp16_nvidia_v3.yaml --config S2S \
@@ -57,7 +68,7 @@ import os
 import shutil
 import time
 from collections import OrderedDict
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import cf_xarray  # noqa: F401  (registers the .cf accessor used below)
 import numpy as np
@@ -72,6 +83,7 @@ from utils import logging_utils
 from utils.YParams import YParams
 from utils.profiling import nvtx_range, nvtx_push, nvtx_pop, ProfileWindow
 from utils.time_cond import decimal_year
+from utils.trend_shift import TrendShift
 
 if not dist.is_initialized():
     dist.init_process_group(backend='nccl', init_method='env://', timeout=timedelta(hours=3))
@@ -91,11 +103,13 @@ class PostprocessInference(Trainer):
                  num_members: int = 40, blend: float = 1.0,
                  feedback: str = 'base', apply_correction: bool = True,
                  years: list | None = None, max_dates: int | None = None,
-                 save_vars: list | None = None, overwrite: bool = False,
+                 save_vars: list | None = None, save_levels: list | None = None, overwrite: bool = False,
                  base_latent: str = 'si', mc_dropout: bool | None = None,
                  latent_cond: str = 'sst', fill_land_sst: bool = True,
                  fill_vars: tuple = ('skin_temperature',),
-                 sst_mode: str = 'predicted', init_dates: list | None = None):
+                 sst_mode: str = 'predicted', init_dates: list | None = None,
+                 trend_file: str | None = None, trend_vars: list | None = None,
+                 trend_date: str = 'centre', seed_offset: int = 0):
         super().__init__(params, world_rank)
         # Feed SST over land back as the mask_fill (270 K) value, matching rollout fine-tuning.
         self.fill_land_sst = bool(fill_land_sst)
@@ -112,6 +126,9 @@ class PostprocessInference(Trainer):
         self.sst_mode = sst_mode
         # Explicit init dates (YYYY-MM-DD, 00 UTC); replaces the config's sel_dates list.
         self.init_dates = list(init_dates) if init_dates else None
+        # Added to the date index in the member seed, so a job given a slice of a date list draws the
+        # same noise for each (date, member) as a job given the whole list (--seed_offset).
+        self.seed_offset = int(seed_offset)
 
         self.num_members = int(num_members)
         self.blend = float(blend)
@@ -158,6 +175,8 @@ class PostprocessInference(Trainer):
         # per member-file, so a full sel_dates x 40-member run would need
         # several TB; restricting to the scored variables keeps it tractable.
         self.save_vars = set(save_vars) if save_vars else None
+        # Pressure levels (hPa) kept in the written files; None => every level.
+        self.save_levels = [float(l) for l in save_levels] if save_levels else None
         # When False, members whose output file already exists are skipped.
         self.overwrite = bool(overwrite)
         # Trainer does not define this (inference.py's Stepper does), so set it
@@ -176,6 +195,21 @@ class PostprocessInference(Trainer):
 
         self.get_dataset()
         self._setup_field_spec()
+
+        # Trend shift (utils/trend_shift.py): roll out in the training climate, add the ERA5
+        # trend offset of each valid time back to the output. None = off, code path unchanged.
+        self.trend = None
+        self.trend_date = trend_date
+        if trend_file:
+            if not os.path.isfile(trend_file):
+                raise FileNotFoundError(f"--trend_shift file not found: {trend_file}")
+            self.trend = TrendShift(trend_file, self.valid_dataset, list(self.params.levels),
+                                    self.device, variables=trend_vars)
+            if world_rank == 0:
+                logging.info(f"Trend shift ON: {trend_file} (centre year {self.trend.centre_year}); "
+                             f"shifted: {self.trend.used}; not shifted: {self.trend.skipped}")
+                if self.use_time_cond:
+                    logging.info(f"Trend shift with a date-conditioned decoder: date input = {trend_date} year")
 
         self.pp_model = None
         if self.apply_correction:
@@ -491,6 +525,29 @@ class PostprocessInference(Trainer):
             sfc[:, k] = torch.where(valid.unsqueeze(0), sfc[:, k], torch.full_like(sfc[:, k], fill))
         return sfc
 
+    def _valid_times(self, start_times, lead):
+        """Python datetimes of start + lead steps, one per sample."""
+        return [datetime(st.year, st.month, st.day, st.hour)
+                + timedelta(hours=lead * self.params['timedelta_hours']) for st in start_times]
+
+    def _to_model_frame(self, sfc, ua, start_times, lead):
+        """Real state at `lead` -> the state the model is run on (trend offset removed). No-op if off."""
+        if self.trend is None:
+            return sfc, ua
+        return self.trend.to_model(sfc, ua, self._valid_times(start_times, lead))
+
+    def _to_real_frame(self, sfc, ua, start_times, lead):
+        """Model output at `lead` -> real state (trend offset of the valid time added). No-op if off."""
+        if self.trend is None:
+            return sfc, ua
+        return self.trend.to_real(sfc, ua, self._valid_times(start_times, lead))
+
+    def _diag_to_real_frame(self, diag, start_times, lead):
+        """Diagnostic output at `lead` -> real frame (trend offset of the valid time added). No-op if off."""
+        if self.trend is None:
+            return diag
+        return self.trend.diag_to_real(diag, self._valid_times(start_times, lead))
+
     @torch.no_grad()
     def _base_step(self, s_cur, ua_cur, cb, vbc_step, step=0):
         """One base-model step in normalised space -> (sfc, ua, diag)."""
@@ -498,6 +555,9 @@ class PostprocessInference(Trainer):
         if self.use_time_cond:
             # valid time of the state being predicted = start + (step+1) days (as in training)
             t_valid = decimal_year(self._start_t, (step + 1) * self.params.timedelta_hours // 24)
+            if self.trend is not None and self.trend_date == 'centre':
+                # the state is in the training climate: keep the time of year, give the centre year
+                t_valid = t_valid - torch.floor(t_valid) + float(np.floor(self.trend.centre_year))
             det.set_time(det.normalise_decimal_year(t_valid).to(self.device))
         try:
             return self._base_step_inner(s_cur, ua_cur, cb, vbc_step)
@@ -524,7 +584,9 @@ class PostprocessInference(Trainer):
         """Full deterministic base rollout, one (sfc, ua, diag) tuple per step.
 
         Only valid when self.share_base: the trajectory is then identical for
-        every member, so it is computed once per init date. Tensors are parked
+        every member, so it is computed once per init date. With --trend_shift
+        the initial condition passed in, and the trajectory returned, are in
+        the model frame (trend offset removed). Tensors are parked
         on the CPU so 45 steps of upper-air fields do not sit on the GPU for the
         whole member loop.
         """
@@ -602,6 +664,17 @@ class PostprocessInference(Trainer):
             B = in_sfc0.shape[0]
             cb = self.constant_boundary_data[:B]
             base_traj = None  # filled lazily when self.share_base
+            # Trend shift: the rollout runs on the state with the offset of its date removed
+            # (model frame); in_sfc0 / in_ua0 stay the real initial condition. Same tensors if off.
+            in_sfc0_m, in_ua0_m = self._to_model_frame(in_sfc0, in_ua0, start_times, 0)
+            if self.trend is not None and world_rank == 0:
+                k = list(self.valid_dataset.surface_variables).index('2m_temperature')
+                d = (in_sfc0[:, k] - in_sfc0_m[:, k]) * float(self.valid_dataset.surface_std.reshape(-1)[k])
+                w = torch.cos(torch.deg2rad(torch.as_tensor(self.params.lat, device=d.device,
+                                                            dtype=d.dtype))).reshape(1, -1, 1)
+                logging.info(f"trend offset removed at start {start_times[0]}: 2m_temperature area mean "
+                             f"{float((d * w).sum() / (w.sum() * d.shape[-1] * d.shape[0])):+.3f} K, "
+                             f"max |offset| {float(d.abs().max()):.2f} K")
 
             for ens_id in my_members:
                 nvtx_push("member")
@@ -622,7 +695,7 @@ class PostprocessInference(Trainer):
 
                 # Seed per (init date, member) so members differ, runs are
                 # reproducible, and no two pairs collide.
-                seed = 100_000 * batch_idx + ens_id
+                seed = 100_000 * (batch_idx + self.seed_offset) + ens_id
                 torch.manual_seed(seed)
                 torch.cuda.manual_seed_all(seed)
 
@@ -639,7 +712,7 @@ class PostprocessInference(Trainer):
                 out_ua[:, 0] = self.valid_dataset.upper_air_inv_transform(
                     in_ua0.cpu()).numpy()
 
-                s_cur, ua_cur = self._fill_land_sst(in_sfc0), in_ua0   # IC masked too: 2019+ files have real skin T over ocean
+                s_cur, ua_cur = self._fill_land_sst(in_sfc0_m), in_ua0_m   # IC masked too: 2019+ files have real skin T over ocean
 
                 for step in range(steps):
                     nvtx_push("lead_step")
@@ -648,16 +721,20 @@ class PostprocessInference(Trainer):
                         # for every member. The per-member seed above still
                         # governs the postprocess-SI draws below.
                         if base_traj is None:
-                            base_traj = self._rollout_base(in_sfc0, in_ua0, cb, vbc, steps)
-                        p_sfc, p_ua, p_diag = (
+                            base_traj = self._rollout_base(in_sfc0_m, in_ua0_m, cb, vbc, steps)
+                        m_sfc, m_ua, p_diag = (
                             t.to(self.device, non_blocking=True) if t is not None else None
                             for t in base_traj[step])
                     else:
                         with nvtx_range("base_step"):
-                            p_sfc, p_ua, p_diag = self._base_step(
+                            m_sfc, m_ua, p_diag = self._base_step(
                                 s_cur, ua_cur, cb, vbc[:, step], step)
 
+                    # m_*: model frame (what is fed back). p_*: real frame (corrected and saved).
+                    m_sfc = self._persist_sst(m_sfc, in_sfc0_m)
+                    p_sfc, p_ua = self._to_real_frame(m_sfc, m_ua, start_times, step + 1)
                     p_sfc = self._persist_sst(p_sfc, in_sfc0)
+                    p_diag = self._diag_to_real_frame(p_diag, start_times, step + 1)
                     # Correct in normalised space, before inv_transform.
                     c_sfc, c_ua, c_diag = self._apply_correction(
                         p_sfc, p_ua, p_diag, step)
@@ -680,9 +757,10 @@ class PostprocessInference(Trainer):
                     nvtx_pop()
 
                     if self.feedback == 'corrected':
-                        s_cur, ua_cur = self._fill_land_sst(c_sfc), c_ua
+                        f_sfc, f_ua = self._to_model_frame(c_sfc, c_ua, start_times, step + 1)
+                        s_cur, ua_cur = self._fill_land_sst(f_sfc), f_ua
                     else:
-                        s_cur, ua_cur = self._fill_land_sst(p_sfc), p_ua
+                        s_cur, ua_cur = self._fill_land_sst(m_sfc), m_ua
                     nvtx_pop()  # lead_step
 
                 with nvtx_range("save_prediction"):
@@ -693,10 +771,10 @@ class PostprocessInference(Trainer):
             logging.info(f"rank {world_rank}: batch {batch_idx} done "
                          f"({time.time() - t0:.0f}s elapsed)")
 
-        if dist.is_initialized():
-            dist.barrier()
-        if world_rank == 0:
-            logging.info(f"All members written in {time.time() - t0:.0f}s")
+        # No barrier: every rank writes its own member files and torchrun waits for all of them. With a
+        # barrier, the ranks that finished first timed out after NCCL's 10-minute default (train.py opens
+        # the process group without a timeout) and aborted a slower rank that was still writing.
+        logging.info(f"rank {world_rank}: all its members written in {time.time() - t0:.0f}s")
 
     # ------------------------------------------------------------------
     # Saving (format matches inference.py / benchmark format_b loader)
@@ -759,7 +837,8 @@ class PostprocessInference(Trainer):
                     f"Prediction from {self.params.nettype} run {self.params.run_num} "
                     f"({tag}, blend={self.blend}, feedback={self.feedback}, "
                     f"base_latent={self.base_latent}, latent_cond={self.latent_cond}, "
-                    f"mc_dropout={self.mc_dropout})")))
+                    f"mc_dropout={self.mc_dropout}, "
+                    f"trend_shift={os.path.basename(self.trend.path) if self.trend is not None else 'off'})")))
             dataset["level"].attrs['axis'] = 'Z'
             dataset['latitude'].attrs['axis'] = 'Y'
             dataset['longitude'].attrs['axis'] = 'X'
@@ -803,6 +882,8 @@ class PostprocessInference(Trainer):
                 {'long_name': "Forecast Valid Time"})
             dataset["level"] = dataset["level"].astype('float32').assign_attrs(
                 {'long_name': 'Level', 'unit': 'hPa'})
+            if self.save_levels is not None:
+                dataset = dataset.sel(level=self.save_levels)
             dataset = dataset.chunk({'time': 1, "level": 1})
             with nvtx_range("to_netcdf"):
                 dataset.to_netcdf(os.path.join(savedir, filename), 'w')
@@ -848,9 +929,28 @@ if __name__ == '__main__':
                              "back and saved); 'predicted' (default) forecasts it.")
     parser.add_argument('--init_dates', default=None, nargs='+',
                         help='Explicit init dates (YYYY-MM-DD, 00 UTC) instead of the config sel_dates.')
+    parser.add_argument('--trend_shift', default=None, type=str,
+                        help='Trend file from `python -m utils.trend_shift`. Rolls the model out in its '
+                             'training climate and adds the ERA5 trend offset of each valid time back to '
+                             'the output. Default: off.')
+    parser.add_argument('--seed_offset', default=0, type=int,
+                        help='Added to the date index in the per-member seed (100000 * index + member). Set it '
+                             'to the position of the first --init_dates entry in a longer list to reproduce '
+                             'that run\'s draws when the list is split over several jobs. Default 0.')
+    parser.add_argument('--trend_vars', default=None, nargs='+',
+                        help='Only shift these variables (default: every variable in the file).')
+    parser.add_argument('--trend_date', default='centre', choices=('centre', 'actual'),
+                        help="With --trend_shift and a date-conditioned decoder: 'centre' (default) gives the "
+                             "decoder the centre year of the training window with the true time of year, "
+                             "matching the shifted state; 'actual' gives the true date.")
     parser.add_argument('--time_cond_dim', default=0, type=int,
                         help='Decimal-year decoder conditioning width; must equal the value the '
                              '--base_ckpt was trained with (0 = off, original model).')
+    parser.add_argument('--det_ckpt', default=None, type=str,
+                        help='Deterministic Pangu checkpoint to load instead of the config\'s '
+                             'checkpoint_path_det (e.g. a train_finetune_det_1step.py checkpoint).')
+    parser.add_argument('--vae_ckpt', default=None, type=str,
+                        help='VAE (c1) checkpoint to load instead of the config\'s checkpoint_path_vae_c1.')
     parser.add_argument('--no_correction', action='store_true',
                         help='Run base-model inference only — the control run to '
                              'compare corrected output against.')
@@ -870,6 +970,9 @@ if __name__ == '__main__':
                         help='Force MC dropout in the base model on or off. Default: '
                              "params.infer_mc_dropout for --base_latent si, off for "
                              "--base_latent deterministic.")
+    parser.add_argument('--base_temperature', default=None, type=float,
+                        help='Override params.base_temperature, the SI sampling temperature '
+                             '(the CRPS decoder fine-tune samples the SI at 1.5).')
     parser.add_argument('--years', default=None, type=int, nargs='+',
                         help='Restrict sel_dates to these init years (default: all).')
     parser.add_argument('--max_dates', default=None, type=int,
@@ -885,6 +988,9 @@ if __name__ == '__main__':
                              'needs ~7 TB. The benchmark scores only '
                              '2m_temperature, geopotential and '
                              'total_precipitation_24hr.')
+    parser.add_argument('--save_levels', default=None, type=float, nargs='+',
+                        help='Only write these pressure levels (hPa) of the upper-air variables. '
+                             'Default: every level.')
     args = parser.parse_args()
 
     params = YParams(os.path.abspath(args.yaml_config), args.config)
@@ -897,10 +1003,21 @@ if __name__ == '__main__':
     params['log_to_wandb'] = False
 
     params['time_cond_dim'] = args.time_cond_dim
+    if args.vae_ckpt:
+        if not os.path.isfile(args.vae_ckpt):
+            raise FileNotFoundError(f"--vae_ckpt not found: {args.vae_ckpt}")
+        params['checkpoint_path_vae_c1'] = os.path.abspath(args.vae_ckpt)
+    if args.det_ckpt:
+        if not os.path.isfile(args.det_ckpt):
+            raise FileNotFoundError(f"--det_ckpt not found: {args.det_ckpt}")
+        params['checkpoint_path_det'] = os.path.abspath(args.det_ckpt)
     if args.base_ckpt:
         if not os.path.isfile(args.base_ckpt):
             raise FileNotFoundError(f"--base_ckpt not found: {args.base_ckpt}")
         params['checkpoint_path_finetuned'] = os.path.abspath(args.base_ckpt)
+
+    if args.base_temperature is not None:
+        params['base_temperature'] = args.base_temperature
 
     if args.inference_steps is not None:
         params['inference_steps'] = args.inference_steps
@@ -946,6 +1063,7 @@ if __name__ == '__main__':
         years=args.years,
         max_dates=args.max_dates,
         save_vars=args.save_vars,
+        save_levels=args.save_levels,
         overwrite=args.overwrite,
         base_latent=args.base_latent,
         mc_dropout=(None if args.mc_dropout is None else args.mc_dropout == 'on'),
@@ -954,6 +1072,10 @@ if __name__ == '__main__':
         fill_vars=tuple(args.fill_vars),
         sst_mode=args.sst_mode,
         init_dates=args.init_dates,
+        trend_file=args.trend_shift,
+        trend_vars=args.trend_vars,
+        trend_date=args.trend_date,
+        seed_offset=args.seed_offset,
     )
     runner.predict()
     logging.info('Postprocess-SI inference DONE — rank %d' % world_rank)
